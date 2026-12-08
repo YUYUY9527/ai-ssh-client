@@ -50,8 +50,11 @@ import {
 import { prepareTerminalPaste, wrapBracketedPaste } from './paste-safety';
 import { buildVimSafePasteSequence, isVimWithoutBracketedPaste } from './vim-paste';
 import {
+  TERMINAL_MODE_RESET_SEQUENCE,
+  clearTerminalModeState,
   createTerminalModeState,
   emitTerminalModeRestore,
+  getTerminalModeStorage,
   loadTerminalModeState,
   saveTerminalModeState,
   scanTerminalModes,
@@ -132,11 +135,6 @@ function withModeRestore(restore: string, chunk: string): string {
   return restore + chunk;
 }
 
-/** 终端模式持久化用的 storage（浏览器无 sessionStorage 时返回 null，交由调用方降级）。 */
-function getModeStorage(): Storage | null {
-  return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
-}
-
 /** Terminal view that owns xterm rendering and delegates runtime sub-concerns to hooks. */
 export function TerminalView({
   liveConnectionId,
@@ -180,12 +178,12 @@ export function TerminalView({
   // 会话切换/首次挂载时从 sessionStorage 载入该会话上次记录的模式（覆盖缓冲已截断的场景）。
   useEffect(() => {
     terminalModeStateRef.current = sessionId
-      ? loadTerminalModeState(getModeStorage(), sessionId)
+      ? loadTerminalModeState(getTerminalModeStorage(), sessionId)
       : createTerminalModeState();
   }, [sessionId]);
 
   const persistModes = useCallback(() => {
-    saveTerminalModeState(getModeStorage(), sessionId, terminalModeStateRef.current);
+    saveTerminalModeState(getTerminalModeStorage(), sessionId, terminalModeStateRef.current);
   }, [sessionId]);
 
   // 每段输出增量扫描模式，并节流持久化（写 sessionStorage 是同步的，避免高频写）。
@@ -325,6 +323,40 @@ export function TerminalView({
   const terminalOutput = useSessionStore((state) => (
     sessionId ? state.outputs[sessionId] || '' : ''
   ));
+  const prevSessionTransitionRef = useRef<{ sessionId: string | null; state: string | undefined }>({
+    sessionId: null,
+    state: undefined,
+  });
+
+  // 远端旧 PTY 断开或即将建立新 PTY（connecting / reconnecting）时，重置前端残留的终端私有模式：
+  // 防止旧 TUI 开启的 ?1003h/?1006h 鼠标跟踪等模式残留到新连上的普通 shell（症状：动鼠标狂刷 ^[[<35;col;rowM）。
+  // 页面刷新重挂存活会话时，state 直接由 restored(closed) 跃迁到 connected，不经过 connecting/reconnecting，不受影响。
+  useEffect(() => {
+    const nextState = activeSession?.state;
+    const prev = prevSessionTransitionRef.current;
+    prevSessionTransitionRef.current = { sessionId, state: nextState };
+
+    if (!sessionId) {
+      return;
+    }
+
+    const sameSessionDisconnected =
+      prev.sessionId === sessionId
+      && prev.state === 'connected'
+      && (nextState === 'closed' || nextState === 'error');
+    const isStartingNewConnection =
+      nextState === 'connecting' || nextState === 'reconnecting';
+
+    if (!sameSessionDisconnected && !isStartingNewConnection) {
+      return;
+    }
+
+    terminalModeStateRef.current = createTerminalModeState();
+    clearTerminalModeState(getTerminalModeStorage(), sessionId);
+    if (xtermRef.current) {
+      xtermRef.current.write(TERMINAL_MODE_RESET_SEQUENCE);
+    }
+  }, [activeSession?.state, sessionId]);
   const isLive = Boolean(liveConnectionId);
   const hasSession = Boolean(sessionId);
   const isRestored = Boolean(activeSession?.restoredFromScrollback);

@@ -7,6 +7,11 @@ import {
   resolveSessionConnection,
 } from '../session/resolve-session-connection';
 import { useSessionStore } from '../session/useSessionStore';
+import {
+  TERMINAL_MODE_RESET_SEQUENCE,
+  clearTerminalModeState,
+  getTerminalModeStorage,
+} from '../session/terminal/terminal-modes';
 
 interface ConnectionState {
   connections: SSHConnection[];
@@ -76,6 +81,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
   connect: async (connection: SSHConnection, cols?: number, rows?: number, settings?: AppSettings) => {
     if (!window.electronAPI) return false;
+
+    // 每次建立全新 SSH 连接（新 PTY）前，清掉旧会话持久化的终端私有模式（如 ?1003h/?1006h 鼠标跟踪），
+    // 防止新连上的普通 shell 继承旧 TUI 状态导致鼠标移动狂刷 ^[[<35;col;rowM。
+    clearTerminalModeState(getTerminalModeStorage(), connection.id);
+    const existingOutput = useSessionStore.getState().outputs[connection.id];
+    if (existingOutput && !existingOutput.endsWith(TERMINAL_MODE_RESET_SEQUENCE)) {
+      useSessionStore.getState().appendOutput(connection.id, TERMINAL_MODE_RESET_SEQUENCE);
+    }
 
     const result = await window.electronAPI.sshConnect(connection, cols, rows, settings);
     if (!result.success) {

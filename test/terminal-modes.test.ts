@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Terminal } from '@xterm/xterm';
 import {
+  TERMINAL_MODE_RESET_SEQUENCE,
+  clearTerminalModeState,
   createTerminalModeState,
   emitTerminalModeRestore,
   loadTerminalModeState,
@@ -18,6 +20,9 @@ function fakeStorage(initial: Record<string, string> = {}): ModeStorage & { map:
     getItem: (key: string) => (map.has(key) ? (map.get(key) as string) : null),
     setItem: (key: string, value: string) => {
       map.set(key, value);
+    },
+    removeItem: (key: string) => {
+      map.delete(key);
     },
   };
 }
@@ -127,6 +132,34 @@ describe('mode state persistence', () => {
     const broken = fakeStorage({ 'ai-ssh-terminal-modes:sess-3': '{not json' });
     expect(loadTerminalModeState(broken, 'sess-3')).toEqual({});
   });
+
+  it('clears persisted mode state on disconnect/close so reconnect does not inherit mouse tracking', () => {
+    const storage = fakeStorage();
+    saveTerminalModeState(storage, 'server-1', {
+      mouseTracking: '1003',
+      sgrMouse: true,
+      bracketedPaste: true,
+    });
+    expect(loadTerminalModeState(storage, 'server-1')).toEqual({
+      mouseTracking: '1003',
+      sgrMouse: true,
+      bracketedPaste: true,
+    });
+
+    clearTerminalModeState(storage, 'server-1');
+    expect(storage.map.has('ai-ssh-terminal-modes:server-1')).toBe(false);
+    expect(loadTerminalModeState(storage, 'server-1')).toEqual({});
+
+    // fallback when removeItem is absent
+    const noRemoveMap = new Map<string, string>();
+    const minimalStorage: ModeStorage = {
+      getItem: (key) => noRemoveMap.get(key) ?? null,
+      setItem: (key, value) => { noRemoveMap.set(key, value); },
+    };
+    saveTerminalModeState(minimalStorage, 'server-2', { mouseTracking: '1003', sgrMouse: true });
+    clearTerminalModeState(minimalStorage, 'server-2');
+    expect(loadTerminalModeState(minimalStorage, 'server-2')).toEqual({});
+  });
 });
 
 describe('mode restore with a real xterm instance', () => {
@@ -152,5 +185,33 @@ describe('mode restore with a real xterm instance', () => {
     term.write(emitTerminalModeRestore(state));
     await tick();
     expect(term.modes.bracketedPasteMode).toBe(true);
+  });
+
+  it('TERMINAL_MODE_RESET_SEQUENCE disables leaked TUI mouse tracking and alt screen', async () => {
+    const term = new Terminal({ cols: 80, rows: 24, scrollback: 1000 });
+    const state = createTerminalModeState();
+
+    // 模拟 TUI（如 htop/vim/btop）开启任意鼠标移动跟踪 + SGR 编码 + bracketed paste + alt screen
+    const tuiEnter = '\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1h';
+    scanTerminalModes(state, tuiEnter);
+    term.write(tuiEnter);
+    await tick();
+    expect(term.modes.mouseTrackingMode).toBe('any');
+    expect(term.modes.bracketedPasteMode).toBe(true);
+    expect(term.modes.applicationCursorKeysMode).toBe(true);
+    expect(term.buffer.active.type).toBe('alternate');
+
+    // 断开 / 重连时写入复位序列，xterm 和模式追踪都应回到普通 shell 态
+    scanTerminalModes(state, TERMINAL_MODE_RESET_SEQUENCE);
+    term.write(TERMINAL_MODE_RESET_SEQUENCE);
+    await tick();
+    expect(term.modes.mouseTrackingMode).toBe('none');
+    expect(term.modes.bracketedPasteMode).toBe(false);
+    expect(term.modes.applicationCursorKeysMode).toBe(false);
+    expect(term.buffer.active.type).toBe('normal');
+    expect(state.mouseTracking).toBeNull();
+    expect(state.sgrMouse).toBe(false);
+    expect(state.bracketedPaste).toBe(false);
+    expect(state.appCursorKeys).toBe(false);
   });
 });

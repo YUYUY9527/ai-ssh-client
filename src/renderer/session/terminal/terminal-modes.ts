@@ -179,6 +179,20 @@ function sanitizeModeState(value: unknown): TerminalModeState {
 export interface ModeStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+/**
+ * 关闭可能由全屏 TUI（vim / htop / btop / tmux 等）遗留的终端私有模式，
+ * 用于会话断开或新建 SSH 连接时把前端 xterm 复位到普通 shell 态，
+ * 避免新连上的 bash 收到残留鼠标跟踪序列（如 ?1003h+?1006h 产生的 ^[[<35;col;rowM）。
+ */
+export const TERMINAL_MODE_RESET_SEQUENCE =
+  '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[?7h\x1b[?25h\x1b[?1049l';
+
+/** 终端模式持久化用的 storage（无 sessionStorage 环境时返回 null）。 */
+export function getTerminalModeStorage(): ModeStorage | null {
+  return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
 }
 
 export function loadTerminalModeState(
@@ -209,6 +223,25 @@ export function saveTerminalModeState(
   }
   try {
     storage.setItem(STORAGE_PREFIX + sessionId, JSON.stringify(sanitizeModeState(state)));
+  } catch {
+    // 忽略：sessionStorage 配额/隐私模式失败不应影响终端
+  }
+}
+
+export function clearTerminalModeState(
+  storage: ModeStorage | null | undefined,
+  sessionId: string | null | undefined,
+): void {
+  if (!storage || !sessionId) {
+    return;
+  }
+  const key = STORAGE_PREFIX + sessionId;
+  try {
+    if (typeof storage.removeItem === 'function') {
+      storage.removeItem(key);
+    } else {
+      storage.setItem(key, '{}');
+    }
   } catch {
     // 忽略：sessionStorage 配额/隐私模式失败不应影响终端
   }

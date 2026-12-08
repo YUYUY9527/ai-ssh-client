@@ -13,6 +13,10 @@ import {
   removeSessionScrollbackSnapshot,
 } from './session-scrollback';
 import { prepareWindowForReplay } from './terminal/terminal-alt';
+import {
+  clearTerminalModeState,
+  getTerminalModeStorage,
+} from './terminal/terminal-modes';
 import type { SessionOutputRecord, SessionRecord } from './session-types';
 import { useAgentStore } from '../store/useAgentStore';
 
@@ -229,6 +233,7 @@ export const useSessionStore = create<SessionStoreState>((set, get) => ({
       };
     });
     removeSessionScrollbackSnapshot(sessionId);
+    clearTerminalModeState(getTerminalModeStorage(), sessionId);
   },
 
   setSessionState: (sessionId, patch) => {
