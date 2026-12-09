@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { Terminal as TerminalIcon, X } from 'lucide-react';
+import { Clipboard, Copy, Terminal as TerminalIcon, X } from 'lucide-react';
 import { getWebSftpClientId } from '../../lib/web';
+import { createClipboardPasteFallback } from './paste-safety';
+import { classifyDockerExecKeyEvent, formatDockerExecPaste } from './docker-exec-paste';
 
 interface DockerExecTerminalProps {
   connectionId: string;
@@ -29,6 +32,29 @@ function readExecTerminalTheme() {
   };
 }
 
+function copyTextToClipboard(text: string): void {
+  const fallbackCopy = () => {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.left = '-9999px';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      textarea.remove();
+    } catch {
+      // 忽略剪贴板权限异常
+    }
+  };
+
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).catch(fallbackCopy);
+    return;
+  }
+  fallbackCopy();
+}
+
 /**
  * 容器内交互式 shell：独立 WebSocket（/api/docker-exec）+ docker exec -it。
  * 与主终端会话完全隔离，关闭弹窗即断开。
@@ -43,7 +69,100 @@ export function DockerExecTerminal({
 }: DockerExecTerminalProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const [connState, setConnState] = useState<'connecting' | 'connected' | 'closed' | 'error'>('connecting');
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  const sendPasteText = useCallback((rawText: string) => {
+    const socket = socketRef.current;
+    const term = termRef.current;
+    if (!rawText || !socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const payload = formatDockerExecPaste(rawText, {
+      bracketedPasteMode: term?.modes?.bracketedPasteMode,
+      isAlternateScreen: term?.buffer.active.type === 'alternate',
+    });
+    if (payload) {
+      socket.send(payload);
+    }
+  }, []);
+
+  const copySelection = useCallback((): boolean => {
+    const selection = termRef.current?.getSelection();
+    if (!selection) {
+      return false;
+    }
+    copyTextToClipboard(selection);
+    return true;
+  }, []);
+
+  const handleContextCopy = useCallback(() => {
+    copySelection();
+    setContextMenu(null);
+    termRef.current?.focus();
+  }, [copySelection]);
+
+  const handleContextPaste = useCallback(() => {
+    setContextMenu(null);
+    const runFallbackPrompt = () => {
+      const text = window.prompt(translate('terminal.clipboardPrompt')) || '';
+      if (text) {
+        sendPasteText(text);
+      }
+      termRef.current?.focus();
+    };
+
+    if (!navigator.clipboard?.readText) {
+      runFallbackPrompt();
+      return;
+    }
+
+    navigator.clipboard.readText().then((text) => {
+      if (text) {
+        sendPasteText(text);
+      }
+      termRef.current?.focus();
+    }).catch(() => {
+      runFallbackPrompt();
+    });
+  }, [sendPasteText, translate]);
+
+  useLayoutEffect(() => {
+    if (!contextMenu || !menuRef.current) return;
+    const rect = menuRef.current.getBoundingClientRect();
+    const nextX = contextMenu.x + rect.width > window.innerWidth - 8
+      ? window.innerWidth - rect.width - 8
+      : contextMenu.x;
+    const nextY = contextMenu.y + rect.height > window.innerHeight - 8
+      ? window.innerHeight - rect.height - 8
+      : contextMenu.y;
+    setMenuPos({ x: Math.max(8, nextX), y: Math.max(8, nextY) });
+  }, [contextMenu]);
+
+  useEffect(() => {
+    if (!contextMenu) return undefined;
+    const onPointerDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setContextMenu(null);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [contextMenu]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -82,6 +201,54 @@ export function DockerExecTerminal({
       clientId: getWebSftpClientId(),
     });
     const socket = new WebSocket(`${protocol}//${window.location.host}/api/docker-exec?${params.toString()}`);
+    socketRef.current = socket;
+
+    // 统一粘贴通道：阻止 xterm 把 Ctrl+V 当作 \x16（quoted-insert）发给容器，
+    // 并拦截原生 paste 事件统一走 formatDockerExecPaste，避免出现 `~~[]` / `[200~` 乱码。
+    const pasteFallback = createClipboardPasteFallback();
+
+    const handlePasteEvent = (event: ClipboardEvent) => {
+      const text = event.clipboardData?.getData('text/plain');
+      if (!text) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      pasteFallback.markHandled();
+      sendPasteText(text);
+    };
+
+    host.addEventListener('paste', handlePasteEvent, true);
+
+    term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+      const action = classifyDockerExecKeyEvent(event, {
+        hasSelection: Boolean(term.getSelection()),
+        isAlternateScreen: term.buffer.active.type === 'alternate',
+      });
+
+      if (action === 'copy') {
+        copySelection();
+        return false;
+      }
+
+      if (action === 'paste') {
+        // 阻止 xterm 发送 \x16；原生 paste 事件优先，收不到时（如 Ctrl+Shift+V）用 Clipboard API 兜底
+        pasteFallback.arm(() => {
+          void navigator.clipboard?.readText?.().then((text) => {
+            if (text) {
+              sendPasteText(text);
+            }
+          }).catch(() => {});
+        });
+        return false;
+      }
+
+      if (action === 'block') {
+        return false;
+      }
+
+      return true;
+    });
 
     const sendResize = () => {
       if (socket.readyState === WebSocket.OPEN) {
@@ -133,15 +300,20 @@ export function DockerExecTerminal({
     observer.observe(host);
 
     return () => {
+      pasteFallback.cancel();
+      host.removeEventListener('paste', handlePasteEvent, true);
       themeObserver.disconnect();
       observer.disconnect();
       dataListener.dispose();
       resizeListener.dispose();
+      if (socketRef.current === socket) {
+        socketRef.current = null;
+      }
       try { socket.close(); } catch { /* ignore */ }
       term.dispose();
       termRef.current = null;
     };
-  }, [connectionId, containerId, shell]);
+  }, [connectionId, containerId, shell, copySelection, sendPasteText]);
 
   const wrapperClass = scoped
     ? 'pointer-events-auto absolute inset-0 z-overlay flex items-center justify-center overflow-y-auto p-4'
@@ -156,7 +328,7 @@ export function DockerExecTerminal({
         : 'status-dot-idle';
 
   return (
-    <div className={wrapperClass}>
+    <div className={wrapperClass} data-docker-exec-terminal="true">
       {/* 不在 backdrop 上绑定 onClose，避免误点遮罩直接杀掉运行中的容器交互 Shell */}
       <div className="modal-backdrop" />
       <div className={`industrial-modal relative my-auto flex ${panelHeightClass} w-full max-w-5xl flex-col overflow-hidden`}>
@@ -181,8 +353,46 @@ export function DockerExecTerminal({
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div ref={hostRef} className="min-h-0 flex-1 bg-[var(--bg-primary)] p-2" />
+        <div
+          ref={hostRef}
+          className="min-h-0 flex-1 bg-[var(--bg-primary)] p-2"
+          onContextMenu={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setMenuPos({ x: event.clientX, y: event.clientY });
+            setContextMenu({ x: event.clientX, y: event.clientY });
+          }}
+        />
       </div>
+      {contextMenu && createPortal(
+        <div
+          ref={menuRef}
+          role="menu"
+          className="app-popover fixed top-auto z-tooltip mt-0 min-w-[148px] py-1"
+          style={{ left: menuPos.x, top: menuPos.y }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={(event) => { event.stopPropagation(); handleContextCopy(); }}
+            className="app-popover-row text-sm text-fg-secondary"
+          >
+            <Copy className="h-4 w-4 shrink-0" />
+            {translate('terminal.copy')}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={(event) => { event.stopPropagation(); handleContextPaste(); }}
+            disabled={connState !== 'connected'}
+            className="app-popover-row text-sm text-fg-secondary disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Clipboard className="h-4 w-4 shrink-0" />
+            {translate('terminal.paste')}
+          </button>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

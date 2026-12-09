@@ -192,6 +192,7 @@ export function ServerMonitorButton({ connectionId, translate }: ServerMonitorBu
   const [showAllCores, setShowAllCores] = useState(false);
   const [panelPosition, setPanelPosition] = useState<{ left: number; top: number } | null>(null);
   const requestSeq = useRef(0);
+  const fetchInFlightRef = useRef(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -202,9 +203,12 @@ export function ServerMonitorButton({ connectionId, translate }: ServerMonitorBu
     [connections, connectionId],
   );
 
-  const fetchMetrics = useCallback(async () => {
+  const fetchMetrics = useCallback(async (options?: { force?: boolean }) => {
     const api = window.electronAPI?.getServerMonitor;
     if (!api || !connectionId) return;
+    if (fetchInFlightRef.current && !options?.force) return;
+    if (!options?.force && typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    fetchInFlightRef.current = true;
     const seq = ++requestSeq.current;
     setLoading(true);
     setError(null);
@@ -236,17 +240,55 @@ export function ServerMonitorButton({ connectionId, translate }: ServerMonitorBu
       if (seq !== requestSeq.current) return;
       setError(err instanceof Error ? err.message : translate('features.monitor.failed'));
     } finally {
-      if (seq === requestSeq.current) setLoading(false);
+      if (seq === requestSeq.current) {
+        fetchInFlightRef.current = false;
+        setLoading(false);
+      }
     }
   }, [connectionId, translate]);
 
-  // 打开时立即采集并按间隔自动刷新；关闭/卸载时停止。
+  // 打开时立即采集并串行轮询（上一次完成后再等 5s），切到后台标签页时暂停，关闭/卸载时停止。
   useEffect(() => {
     if (!open || !supported || !connectionId) return;
     if (connections.length === 0) void loadConnections();
-    void fetchMetrics();
-    const timer = setInterval(() => { void fetchMetrics(); }, REFRESH_INTERVAL_MS);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => { void loop(); }, REFRESH_INTERVAL_MS);
+    };
+
+    const loop = async () => {
+      await fetchMetrics();
+      scheduleNext();
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled || fetchInFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        void loop();
+      }
+    };
+
+    void loop();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      cancelled = true;
+      requestSeq.current += 1;
+      fetchInFlightRef.current = false;
+      if (timer !== null) clearTimeout(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
   }, [open, supported, connectionId, fetchMetrics, connections.length, loadConnections]);
 
   const fetchExtraTab = useCallback(async (tab: 'ports' | 'services' | 'crontab' | 'firewall') => {

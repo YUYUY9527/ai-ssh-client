@@ -30,18 +30,17 @@ const EMPTY_PROVIDER_FORM: ProviderFormState = {
 };
 
 function getProviderTypeLabel(type: AIProviderType): string {
-  // 后端统一走 OpenAI-compatible /chat/completions；预设仅影响默认 URL/模型
+  // 后端统一走 OpenAI-compatible /chat/completions（anthropic 走原生适配器）；预设仅影响默认 URL/模型
   switch (type) {
     case 'openai':
-      return 'OpenAI';
     case 'openai-compatible':
-      return 'OpenAI Compatible';
+      return 'OpenAI';
     case 'anthropic':
-      return 'Anthropic (compatible)';
+      return 'Anthropic';
     case 'gemini':
-      return 'Gemini (compatible)';
+      return 'Gemini';
     case 'ollama':
-      return 'Ollama (compatible)';
+      return 'Ollama';
     default:
       return type;
   }
@@ -123,7 +122,7 @@ export function AIProviderSettings() {
     setEditingProvider(provider);
     setProviderForm({
       name: provider.name,
-      type: provider.type,
+      type: provider.type === 'openai-compatible' ? 'openai' : provider.type,
       apiKey: '',
       baseUrl: provider.baseUrl || '',
       model: provider.model || '',
@@ -342,10 +341,9 @@ export function AIProviderSettings() {
                 value={providerForm.type}
                 options={[
                   { value: 'openai', label: 'OpenAI' },
-                  { value: 'openai-compatible', label: 'OpenAI Compatible' },
-                  { value: 'anthropic', label: 'Anthropic (compatible endpoint)' },
-                  { value: 'gemini', label: 'Gemini (compatible endpoint)' },
-                  { value: 'ollama', label: 'Ollama (compatible endpoint)' },
+                  { value: 'anthropic', label: 'Anthropic' },
+                  { value: 'gemini', label: 'Gemini' },
+                  { value: 'ollama', label: 'Ollama' },
                 ]}
                 onChange={(value) => setProviderForm({ ...providerForm, type: value as AIProviderType })}
               />

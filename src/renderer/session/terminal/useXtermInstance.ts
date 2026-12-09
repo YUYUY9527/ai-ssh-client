@@ -300,6 +300,10 @@ export function useXtermInstance({
     const shouldHandlePaste = (eventTarget: EventTarget | null) => {
       const targetNode = eventTarget instanceof Node ? eventTarget : null;
       const activeElement = document.activeElement;
+      // 容器终端弹窗打开时，不要由背后主终端的 document 监听器抢走粘贴事件
+      if (document.querySelector('[data-docker-exec-terminal="true"]')) {
+        return false;
+      }
       const isEditable = activeElement instanceof HTMLElement
         && (
           activeElement.isContentEditable

@@ -2021,20 +2021,47 @@ app.get('/api/ssh/:id/output-buffer', route((request) => {
   });
 }));
 // 服务器监控仪表盘：独立 exec 通道采集 /proc、/sys 与 df，不干扰交互 shell 与 Agent 执行。
+// 按 SSH client 做单飞合并与 2s 短缓存：底栏与工具栏监控卡片同时开启时共用一次采集，避免重复占满 MaxSessions。
+const MONITOR_CACHE_TTL_MS = 2000;
+const monitorFetchCache = new WeakMap();
+
 app.get('/api/ssh/:id/monitor', route(async (request) => {
   const session = getSession(request.params.id, requestClientId(request));
-  // 先跑一次极轻量命令测一次往返延迟（失败不影响主采集）。
-  let latencyMs;
-  try {
-    const startedAt = Date.now();
-    await execCommand(session.client, 'true', { timeoutMs: 3000 });
-    latencyMs = Date.now() - startedAt;
-  } catch {
-    latencyMs = undefined;
+  const client = session.client;
+  const now = Date.now();
+  let entry = client && typeof client === 'object' ? monitorFetchCache.get(client) : null;
+  if (entry && !entry.inFlight && entry.data && now - entry.cachedAt < MONITOR_CACHE_TTL_MS) {
+    const metrics = { ...entry.data };
+    if (session.connectedAt) metrics.sessionConnectedMs = Date.now() - session.connectedAt;
+    return success(metrics);
   }
-  const { output } = await execCommand(session.client, buildMonitorCommand(), { timeoutMs: 8000 });
-  const metrics = parseMonitorOutput(output);
-  if (latencyMs !== undefined) metrics.latencyMs = latencyMs;
+  if (!entry) {
+    entry = { inFlight: null, cachedAt: 0, data: null };
+    if (client && typeof client === 'object') monitorFetchCache.set(client, entry);
+  }
+  if (!entry.inFlight) {
+    entry.inFlight = (async () => {
+      // 先跑一次极轻量命令测一次往返延迟（失败不影响主采集）。
+      let latencyMs;
+      try {
+        const startedAt = Date.now();
+        await execCommand(client, 'true', { timeoutMs: 3000 });
+        latencyMs = Date.now() - startedAt;
+      } catch {
+        latencyMs = undefined;
+      }
+      const { output } = await execCommand(client, buildMonitorCommand(), { timeoutMs: 8000 });
+      const metrics = parseMonitorOutput(output);
+      if (latencyMs !== undefined) metrics.latencyMs = latencyMs;
+      entry.data = metrics;
+      entry.cachedAt = Date.now();
+      return metrics;
+    })().finally(() => {
+      entry.inFlight = null;
+    });
+  }
+  const collected = await entry.inFlight;
+  const metrics = { ...collected };
   if (session.connectedAt) metrics.sessionConnectedMs = Date.now() - session.connectedAt;
   return success(metrics);
 }));

@@ -30,6 +30,42 @@ function shellArg(value) {
 
 /** 每个 SSH client 缓存是否需要 `sudo -n docker` 提权。 */
 const sudoPrefixCache = new WeakMap();
+/** 每个 SSH client 缓存已探测成功的 Docker 版本，避免每 5 秒轮询都多开一条 exec 通道。 */
+const dockerVersionCache = new WeakMap();
+
+const TRANSIENT_EXEC_ERROR_RE = /timed out|timeout|channel open failure|administratively prohibited|unable to exec|EAGAIN|ECONNRESET|ETIMEDOUT/i;
+
+function isTransientExecError(error) {
+  if (!error) return false;
+  if (error.code === 'timeout') return true;
+  return TRANSIENT_EXEC_ERROR_RE.test(String(error.message || error));
+}
+
+function delay(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+async function execWithTransientRetry(client, command, options = {}) {
+  const maxAttempts = Number(options.retries ?? 1) + 1;
+  const retryDelayMs = Number(options.retryDelayMs ?? 350);
+  let lastError = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await execCommand(client, command, options);
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 < maxAttempts && isTransientExecError(error)) {
+        await delay(retryDelayMs);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
 
 async function resolveDockerPrefix(client) {
   if (client && typeof client === 'object' && sudoPrefixCache.has(client)) {
@@ -41,10 +77,13 @@ async function resolveDockerPrefix(client) {
 async function runDocker(client, args, options = {}) {
   const prefix = await resolveDockerPrefix(client);
   const command = [...prefix, ...args.map(shellArg)].join(' ');
-  const result = await execCommand(client, command, {
+  const execOptions = {
     timeoutMs: Number(options.timeoutMs || DEFAULT_TIMEOUT_MS),
     maxBytes: options.maxBytes,
-  });
+    retries: options.retries,
+    retryDelayMs: options.retryDelayMs,
+  };
+  const result = await execWithTransientRetry(client, command, execOptions);
   // 若普通 docker 因权限被拒（非 docker 组），自动探测 `sudo -n docker`
   if (
     result.exitCode !== 0
@@ -52,10 +91,7 @@ async function runDocker(client, args, options = {}) {
     && /permission denied|got permission denied/i.test(String(result.stderr || result.output || ''))
   ) {
     const sudoCmd = ['sudo', '-n', 'docker', ...args.map(shellArg)].join(' ');
-    const sudoResult = await execCommand(client, sudoCmd, {
-      timeoutMs: Number(options.timeoutMs || DEFAULT_TIMEOUT_MS),
-      maxBytes: options.maxBytes,
-    });
+    const sudoResult = await execWithTransientRetry(client, sudoCmd, execOptions);
     if (sudoResult.exitCode === 0) {
       if (client && typeof client === 'object') sudoPrefixCache.set(client, ['sudo', '-n', 'docker']);
       return sudoResult;
@@ -106,12 +142,22 @@ function parseContainerLines(output) {
 }
 
 async function dockerVersion(client) {
+  if (client && typeof client === 'object' && dockerVersionCache.has(client)) {
+    return { available: true, version: dockerVersionCache.get(client) };
+  }
   try {
     const result = await runDocker(client, ['version', '--format', '{{.Server.Version}}']);
     const version = String(result.output || '').trim();
-    if (result.exitCode === 0 && version) return { available: true, version };
+    if (result.exitCode === 0 && version) {
+      if (client && typeof client === 'object') dockerVersionCache.set(client, version);
+      return { available: true, version };
+    }
     return { available: false, version: '', error: String(result.stderr || '').trim() };
   } catch (error) {
+    // 临时超时或 SSH 通道拥堵不能伪装成“服务器无 Docker”，向上抛给路由返回临时错误
+    if (isTransientExecError(error)) {
+      throw error;
+    }
     return { available: false, version: '', error: error.message };
   }
 }
@@ -124,6 +170,7 @@ async function listContainers(client) {
   const result = await runDocker(client, ['ps', '-a', '--format', '{{json .}}'], { maxBytes: 2 * 1024 * 1024 });
   if (result.exitCode !== 0) {
     const error = String(result.stderr || '').trim() || 'docker ps failed';
+    if (client && typeof client === 'object') dockerVersionCache.delete(client);
     return { available: false, version: version.version, error, containers: [] };
   }
   return { available: true, version: version.version, containers: parseContainerLines(result.output) };

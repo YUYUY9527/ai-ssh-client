@@ -176,40 +176,77 @@ export function DockerPanel({ connectionId, translate, onClose }: DockerPanelPro
     void loadResourceTab(activeTab);
   }, [activeTab, available, overlay.isActive, loadResourceTab]);
 
-  const refresh = useCallback(async () => {
+  const refreshInFlightRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const availableRef = useRef<boolean | null>(null);
+  availableRef.current = available;
+
+  const refresh = useCallback(async (options?: { force?: boolean; resetUnavailable?: boolean }) => {
+    if (refreshInFlightRef.current && !options?.force) {
+      return;
+    }
     const api = window.electronAPI?.listDockerContainers;
     if (!api) {
       setAvailable(false);
       setError(translate('terminal.docker.unavailable'));
       return;
     }
+    if (options?.resetUnavailable) {
+      setAvailable(null);
+      setError(null);
+    }
+    refreshInFlightRef.current = true;
+    const seq = ++refreshSeqRef.current;
     try {
       const result = await api(connectionId);
+      if (seq !== refreshSeqRef.current) return;
       if (result.success) {
         setAvailable(result.data.available);
         setVersion(result.data.version);
         setError(result.data.error || null);
         setContainers(result.data.containers || []);
       } else {
-        setAvailable(false);
+        // 已确认 Docker 可用后遇到临时超时/通道拥堵，保留列表并仅在顶部报错，避免误判为“无 Docker”
+        if (availableRef.current !== true) {
+          setAvailable(false);
+        }
         setError(result.error || translate('terminal.docker.unavailable'));
       }
     } catch (caught) {
-      setAvailable(false);
+      if (seq !== refreshSeqRef.current) return;
+      if (availableRef.current !== true) {
+        setAvailable(false);
+      }
       setError(caught instanceof Error ? caught.message : translate('terminal.docker.unavailable'));
+    } finally {
+      if (seq === refreshSeqRef.current) {
+        refreshInFlightRef.current = false;
+      }
     }
   }, [connectionId, translate]);
 
-  // 仅当前会话处于激活可见态时轮询容器状态；切回本会话时自动补刷一次
+  // 仅当前会话处于激活可见态时串行轮询容器状态：等上一轮完成后再延迟 5s 发起下一轮，
+  // 防止慢连接下多轮请求并发堆叠打满 SSH MaxSessions 引发超时误报“无 Docker”。
   useEffect(() => {
     if (!overlay.isActive) {
       setOpenMenu(null);
       setPruneMenu(null);
       return undefined;
     }
-    void refresh();
-    const timer = window.setInterval(() => { void refresh(); }, 5000);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | null = null;
+    const loop = async () => {
+      await refresh();
+      if (cancelled) return;
+      timer = window.setTimeout(() => { void loop(); }, 5000);
+    };
+    void loop();
+    return () => {
+      cancelled = true;
+      refreshSeqRef.current += 1;
+      refreshInFlightRef.current = false;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [refresh, overlay.isActive]);
 
   // 点击外部或窗口尺寸变化时关闭浮动菜单
@@ -792,7 +829,7 @@ export function DockerPanel({ connectionId, translate, onClose }: DockerPanelPro
               {error ? <p className="mt-1 text-xs leading-5 text-danger">{error}</p> : null}
               <p className="mt-1 text-xs leading-5 text-fg-muted">{translate('terminal.docker.unavailableHint')}</p>
             </div>
-            <button type="button" className="toolbar-button" onClick={() => { void refresh(); }}>
+            <button type="button" className="toolbar-button" onClick={() => { void refresh({ force: true, resetUnavailable: true }); }}>
               <RefreshCw className="h-3.5 w-3.5" />{translate('terminal.docker.retry')}
             </button>
           </div>

@@ -74,4 +74,44 @@ describe('FooterServerMonitor 采集时机', () => {
     expect(api).toHaveBeenCalledTimes(1);
     expect(api).toHaveBeenCalledWith('c1');
   });
+
+  it('慢请求未返回时不会在 5 秒后并发叠加第二次采集', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveFirst: ((value: unknown) => void) | null = null;
+      const api = vi.fn().mockImplementation(() => new Promise((resolve) => {
+        resolveFirst = resolve;
+      }));
+      (window as unknown as { electronAPI: unknown }).electronAPI = { getServerMonitor: api };
+
+      useSessionStore.setState({
+        activeSessionId: 'c1',
+        sessions: { c1: session('connected') } as never,
+        orderedSessionIds: ['c1'],
+      });
+
+      await act(async () => {
+        root.render(createElement(FooterServerMonitor));
+      });
+      expect(api).toHaveBeenCalledTimes(1);
+
+      // 超过 5s、10s 时首次请求仍未返回，不得叠发新请求
+      await act(async () => {
+        vi.advanceTimersByTime(12000);
+      });
+      expect(api).toHaveBeenCalledTimes(1);
+
+      // 首次请求返回后，再过 5s 才发起下一次
+      await act(async () => {
+        resolveFirst?.({ success: true, data: metrics });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(api).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -82,21 +82,62 @@ export function FooterServerMonitor() {
     const api = window.electronAPI?.getServerMonitor;
     if (!api) return;
 
+    let cancelled = false;
+    let timer: number | null = null;
+    let inFlight = false;
+
     const fetchMetrics = async () => {
+      if (cancelled || inFlight) return;
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      inFlight = true;
       const seq = ++requestSeq.current;
       try {
         const result = await api(connectionId);
-        if (seq !== requestSeq.current) return;
+        if (cancelled || seq !== requestSeq.current) return;
         if (result.success && result.data) setMetrics(result.data);
       } catch {
         // 底栏静默：采集失败保留上一次的好数据，不在这里刷错误提示（有监控卡片兜底）。
+      } finally {
+        inFlight = false;
       }
     };
 
-    void fetchMetrics();
-    const timer = window.setInterval(fetchMetrics, REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void loop();
+      }, REFRESH_INTERVAL_MS);
+    };
+
+    const loop = async () => {
+      await fetchMetrics();
+      scheduleNext();
+    };
+
+    const handleVisibilityChange = () => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+        void loop();
+      }
+    };
+
+    void loop();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      cancelled = true;
+      requestSeq.current += 1;
+      if (timer !== null) window.clearTimeout(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
   }, [supported, connectionId, isConnected]);
 
   if (!supported || !connectionId || !metrics) return null;

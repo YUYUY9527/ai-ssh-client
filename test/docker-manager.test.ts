@@ -307,4 +307,64 @@ describe('docker-manager', () => {
     expect(commands).toContain('docker image prune -f');
     await expect(pruneDocker(client, 'volumes')).rejects.toThrow(/Unsupported prune target/);
   });
+
+  it('listContainers 缓存同一连接的 docker 版本，避免轮询重复探测', async () => {
+    let versionCalls = 0;
+    const client = fakeClient((command) => {
+      if (command.includes('version')) {
+        versionCalls += 1;
+        return { stdout: '26.1.0\n', code: 0 };
+      }
+      if (command.includes('ps -a')) {
+        return { stdout: JSON.stringify({ ID: 'c1', Names: 'app', Image: 'node', State: 'running' }), code: 0 };
+      }
+      return { code: 1 };
+    });
+    const first = await listContainers(client);
+    const second = await listContainers(client);
+    expect(first.available).toBe(true);
+    expect(second.available).toBe(true);
+    expect(versionCalls).toBe(1);
+  });
+
+  it('listContainers 遇到临时通道打开失败会自动重试一次，不会误判无 Docker', async () => {
+    let versionAttempts = 0;
+    const client = {
+      exec(command: string, callback: (error: Error | null, stream?: any) => void) {
+        if (command.includes('version')) {
+          versionAttempts += 1;
+          if (versionAttempts === 1) {
+            callback(new Error('Channel open failure: administratively prohibited'));
+            return;
+          }
+        }
+        const stream: any = new EventEmitter();
+        stream.stderr = new EventEmitter();
+        setImmediate(() => {
+          if (command.includes('version')) {
+            stream.emit('data', Buffer.from('26.1.0\n'));
+          } else {
+            stream.emit('data', Buffer.from(JSON.stringify({ ID: 'c1', Names: 'app', Image: 'node', State: 'running' })));
+          }
+          stream.emit('close', 0);
+        });
+        callback(null, stream);
+      },
+    };
+    const result = await listContainers(client);
+    expect(result.available).toBe(true);
+    expect(result.version).toBe('26.1.0');
+    expect(versionAttempts).toBe(2);
+  });
+
+  it('listContainers 重试后仍因超时失败时抛出异常，而不是伪装成 available=false', async () => {
+    const client = {
+      exec(_command: string, callback: (error: Error | null) => void) {
+        const err: any = new Error('Remote command timed out after 15000ms');
+        err.code = 'timeout';
+        callback(err);
+      },
+    };
+    await expect(listContainers(client)).rejects.toThrow(/timed out/i);
+  });
 });
