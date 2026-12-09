@@ -16,6 +16,7 @@ import { ensureWebFontLoaded } from '../../hooks/web-fonts';
 import { isOpenableHttpUrl, ShellIntegrationParser, type ShellIntegrationState } from './shell-integration';
 import { parseTerminalAgentPaste } from '../../agent/terminal-agent-chat';
 import { createClipboardPasteFallback, gateTerminalPaste, wrapBracketedPaste } from './paste-safety';
+import { createTerminalPathLinkProvider, type TerminalPathLinkActivation } from './terminal-path-links';
 import { useSessionStore } from '../useSessionStore';
 
 interface XtermInstanceOptions {
@@ -43,6 +44,8 @@ interface XtermInstanceOptions {
   terminalTheme: string;
   xtermRef: MutableRefObject<XTerm | null>;
   onShellIntegrationStateChange?: (state: ShellIntegrationState) => void;
+  /** Ctrl/Cmd + 单击终端内的路径或 `ls -l` 文件名时回调。 */
+  onPathLinkClick?: (match: TerminalPathLinkActivation) => void;
 }
 
 /** 打开 HTTP(S) 链接：优先新窗口，失败时用 a 标签回退。 */
@@ -87,6 +90,7 @@ export function useXtermInstance({
   terminalTheme,
   xtermRef,
   onShellIntegrationStateChange,
+  onPathLinkClick,
 }: XtermInstanceOptions) {
   const fitAddonRef = useRef<FitAddon | null>(null);
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
@@ -95,6 +99,7 @@ export function useXtermInstance({
   const fitTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // resize RAF 节流：高频 resize（窗口拖动/侧栏切换）合并为一帧一次，只发最新尺寸
   const pendingResizeRef = useRef<{ cols: number; rows: number } | null>(null);
+  const lastSentResizeRef = useRef<{ connectionId: string; cols: number; rows: number } | null>(null);
   const resizeRafRef = useRef<number | null>(null);
   const liveConnectionIdRef = useRef(liveConnectionId);
   const onMultilinePasteRequestRef = useRef(onMultilinePasteRequest);
@@ -103,6 +108,8 @@ export function useXtermInstance({
   const onEscapeKeyRef = useRef(onEscapeKey);
   const canSubmitPastedAgentInputRef = useRef(canSubmitPastedAgentInput);
   const onShellIntegrationStateChangeRef = useRef(onShellIntegrationStateChange);
+  const onPathLinkClickRef = useRef(onPathLinkClick);
+  onPathLinkClickRef.current = onPathLinkClick;
   const copyOnSelectRef = useRef(false);
   const shellIntegrationEnabledRef = useRef(true);
   const copySelectionRef = useRef(copyTerminalSelectionToClipboard);
@@ -139,8 +146,14 @@ export function useXtermInstance({
     resizeRafRef.current = null;
     const pending = pendingResizeRef.current;
     pendingResizeRef.current = null;
-    if (pending && liveConnectionIdRef.current && window.electronAPI) {
-      window.electronAPI.sshResize(liveConnectionIdRef.current, pending.cols, pending.rows);
+    const connId = liveConnectionIdRef.current;
+    if (pending && connId && window.electronAPI) {
+      const last = lastSentResizeRef.current;
+      if (last && last.connectionId === connId && last.cols === pending.cols && last.rows === pending.rows) {
+        return;
+      }
+      lastSentResizeRef.current = { connectionId: connId, cols: pending.cols, rows: pending.rows };
+      window.electronAPI.sshResize(connId, pending.cols, pending.rows);
     }
   }, []);
 
@@ -196,6 +209,8 @@ export function useXtermInstance({
     if (!liveConnectionId || !liveState || liveState !== 'connected' || prev === 'connected') {
       return;
     }
+    // 新建/重连成功时重置去重缓存，确保首帧必定同步一次最新尺寸给新 PTY
+    lastSentResizeRef.current = null;
     const doFit = () => {
       if (liveConnectionIdRef.current === liveConnectionId) {
         fitAndResize();
@@ -261,7 +276,7 @@ export function useXtermInstance({
       theme: TERMINAL_THEMES[terminalTheme],
       fontFamily: getTerminalFontFamily(settings?.fontFamily),
       fontSize,
-      lineHeight: 1.2,
+      lineHeight: 1.28,
       cursorBlink: initialRuntime.cursorBlink,
       allowTransparency: true,
       cursorStyle: initialRuntime.cursorStyle,
@@ -277,6 +292,15 @@ export function useXtermInstance({
     term.loadAddon(fitAddon);
     term.loadAddon(searchAddon);
     term.loadAddon(webLinksAddon);
+
+    const pathLinkDisposable = term.registerLinkProvider(
+      createTerminalPathLinkProvider({
+        term,
+        onActivate: (match) => {
+          onPathLinkClickRef.current?.(match);
+        },
+      }),
+    );
 
     term.open(terminalRef.current);
     xtermRef.current = term;
@@ -496,6 +520,7 @@ export function useXtermInstance({
       document.removeEventListener('paste', handleTerminalPaste, true);
       // 实例销毁后不要再触发 Ctrl+V 的剪贴板兜底，避免把内容发到下一个会话。
       pasteFallback.cancel();
+      pathLinkDisposable.dispose();
       writeParsedDisposable.dispose();
       if (webglAddonRef.current) {
         try { webglAddonRef.current.dispose(); } catch { /* ignore */ }

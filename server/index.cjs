@@ -1111,6 +1111,31 @@ function createOutputDecoder(encoding) {
   }
 }
 
+// 优先 1-RTT KEX 与现代 AEAD 加密算法（仍完整保留兼容算法），降低跨网握手与加解密延迟
+const FAST_SSH_ALGORITHMS = {
+  kex: [
+    'curve25519-sha256@libssh.org',
+    'curve25519-sha256',
+    'ecdh-sha2-nistp256',
+    'ecdh-sha2-nistp384',
+    'ecdh-sha2-nistp521',
+    'diffie-hellman-group14-sha256',
+    'diffie-hellman-group-exchange-sha256',
+    'diffie-hellman-group15-sha512',
+    'diffie-hellman-group16-sha512',
+    'diffie-hellman-group17-sha512',
+    'diffie-hellman-group18-sha512',
+  ],
+  cipher: [
+    'aes128-gcm@openssh.com',
+    'aes256-gcm@openssh.com',
+    'chacha20-poly1305@openssh.com',
+    'aes128-ctr',
+    'aes192-ctr',
+    'aes256-ctr',
+  ],
+};
+
 async function connectSsh(rawConnection, cols, rows, settings = defaultSettings, clientId = '') {
   const connection = sshKeys.resolveConnectionCredentials(rawConnection, readStore());
   const kbHandler = createKeyboardInteractiveHandler(clientId, connection.id);
@@ -1283,11 +1308,65 @@ async function connectSsh(rawConnection, cols, rows, settings = defaultSettings,
                 // ignore
               }
             }
+            let firstChunkSeen = false;
+            let initialFinishTimer = null;
+            let startupTimer = null;
+
+            const completeConnect = () => {
+              if (initialFinishTimer) {
+                clearTimeout(initialFinishTimer);
+                initialFinishTimer = null;
+              }
+              finish(success({
+                sessionId: connection.id,
+                initialOutput: session.outputBuffer || '',
+              }));
+            };
+
+            // 登录后自动执行初始化命令（如 cd /srv/app && tmux attach）
+            const startupCmd = typeof connection.startupCommand === 'string'
+              ? connection.startupCommand.trim()
+              : '';
+            const triggerStartupCmd = () => {
+              if (!startupCmd || !startupTimer) {
+                return;
+              }
+              clearTimeout(startupTimer);
+              startupTimer = null;
+              if (session.ready && session.stream) {
+                try {
+                  session.stream.write(`${startupCmd}\n`);
+                } catch {
+                  // ignore
+                }
+              }
+            };
+
             stream
               .on('data', (data) => {
                 publishShellOutput(data);
+                if (!firstChunkSeen) {
+                  firstChunkSeen = true;
+                  // 收到首帧输出后用极短合并窗口（20ms）立刻返回，不再死等 120ms
+                  if (!settled && initialFinishTimer) {
+                    clearTimeout(initialFinishTimer);
+                    initialFinishTimer = setTimeout(completeConnect, 20);
+                  }
+                  if (startupCmd && startupTimer) {
+                    clearTimeout(startupTimer);
+                    startupTimer = setTimeout(triggerStartupCmd, 60);
+                  }
+                }
               })
               .on('close', () => {
+                if (initialFinishTimer) {
+                  clearTimeout(initialFinishTimer);
+                  initialFinishTimer = null;
+                }
+                if (startupTimer) {
+                  clearTimeout(startupTimer);
+                  startupTimer = null;
+                }
                 // 冲刷解码器尾部残留字节
                 const tail = session.outputDecoder.end();
                 if (tail) {
@@ -1308,28 +1387,11 @@ async function connectSsh(rawConnection, cols, rows, settings = defaultSettings,
               type: 'state',
               state: stateFor(connection.id, clientId),
             });
-            // 登录后自动执行初始化命令（如 cd /srv/app && tmux attach）
-            const startupCmd = typeof connection.startupCommand === 'string'
-              ? connection.startupCommand.trim()
-              : '';
             if (startupCmd) {
-              setTimeout(() => {
-                if (session.ready && session.stream) {
-                  try {
-                    session.stream.write(`${startupCmd}\n`);
-                  } catch {
-                    // ignore
-                  }
-                }
-              }, 350);
+              startupTimer = setTimeout(triggerStartupCmd, 350);
             }
-            // 稍等首包 MOTD/提示符进入缓冲，随 connect 响应一并返回
-            setTimeout(() => {
-              finish(success({
-                sessionId: connection.id,
-                initialOutput: session.outputBuffer || '',
-              }));
-            }, 120);
+            // 最多等 120ms 兜底（静默 shell），有首帧输出时在上面提前 20ms 返回
+            initialFinishTimer = setTimeout(completeConnect, 120);
           };
         if (shellExtra) {
           client.shell(shellOpts, shellExtra, onShell);
@@ -1368,6 +1430,7 @@ async function connectSsh(rawConnection, cols, rows, settings = defaultSettings,
         keepaliveInterval: Math.max(0, Number(settings.keepaliveInterval || 0)) * 1000,
         keepaliveCountMax: settings.keepaliveCountMax || 3,
         readyTimeout: 20000,
+        algorithms: FAST_SSH_ALGORITHMS,
         // 代理 / 跳板机隧道；直连时为 undefined，ssh2 自行建 TCP。
         sock: sock || undefined,
         // 主机密钥校验（TOFU）：不传则 ssh2 默认自动接受任意主机密钥。

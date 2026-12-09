@@ -381,20 +381,25 @@ export function SessionWorkspace({
       >
         {tabs.map((tab) => {
           const rect = rectByTab.get(tab.id);
-          if (!rect) {
-            return null;
-          }
+          const isVisible = Boolean(rect);
           const isFocused = tab.id === activeTabId;
-          const style: CSSProperties = {
-            left: `${rect.x * 100}%`,
-            top: `${rect.y * 100}%`,
-            width: `${rect.w * 100}%`,
-            height: `${rect.h * 100}%`,
-          };
+          const style: CSSProperties | undefined = rect
+            ? {
+              left: `${rect.x * 100}%`,
+              top: `${rect.y * 100}%`,
+              width: `${rect.w * 100}%`,
+              height: `${rect.h * 100}%`,
+            }
+            : undefined;
           return (
             <div
               key={tab.id}
-              className={`absolute flex flex-col overflow-hidden ${isFocused && isSplit ? 'outline outline-1 -outline-offset-1 outline-accent' : ''}`}
+              aria-hidden={!isVisible}
+              className={
+                isVisible
+                  ? `absolute flex flex-col overflow-hidden ${isFocused && isSplit ? 'outline outline-1 -outline-offset-1 outline-accent' : ''}`
+                  : 'hidden'
+              }
               style={style}
               onPointerDown={() => onFocusTab?.(tab.id)}
             >

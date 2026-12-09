@@ -555,6 +555,7 @@ export function FileTransfer({ connectionId, isLive }: FileTransferProps) {
   const mkdirInputRef = useRef<HTMLInputElement>(null);
   const chmodInputRef = useRef<HTMLInputElement>(null);
   const pathInputRef = useRef<HTMLInputElement>(null);
+  const pathScrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pathSuggestRef = useRef<HTMLDivElement>(null);
   const toolbarMenuRef = useRef<HTMLDivElement>(null);
@@ -957,6 +958,83 @@ export function FileTransfer({ connectionId, isLive }: FileTransferProps) {
     }, 0);
     return () => window.clearTimeout(timer);
   }, [pathEditOpen]);
+
+  // 路径变化或切回面包屑视图时在绘制前自动滚动到最右侧，确保当前所在目录可见且不闪跳
+  useLayoutEffect(() => {
+    if (activeView !== 'files' || pathEditOpen || !overlay.isActive) return;
+    const el = pathScrollRef.current;
+    if (!el) return;
+    const scrollToEnd = () => {
+      el.scrollLeft = el.scrollWidth;
+    };
+    scrollToEnd();
+    const raf = window.requestAnimationFrame(scrollToEnd);
+    return () => window.cancelAnimationFrame(raf);
+  }, [currentPath, pathEditOpen, activeView, overlay.isActive]);
+
+  // 面包屑目录条支持鼠标滚轮横向滚动（non-passive 以阻止页面垂直滚动）
+  useEffect(() => {
+    if (activeView !== 'files' || pathEditOpen) return;
+    const el = pathScrollRef.current;
+    if (!el) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      const delta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+      if (delta === 0) return;
+      event.preventDefault();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [activeView, pathEditOpen]);
+
+  // 响应终端 Ctrl/Cmd+点击 路径或文件名：目录直接跳转，文件打开预览/编辑器
+  useEffect(() => {
+    const handleOpenRemoteFile = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        connectionId?: string;
+        path?: string;
+        parentDir?: string;
+        isDirectory?: boolean;
+      }>).detail;
+      if (!detail || detail.connectionId !== connectionId || !detail.path || !isLive) return;
+      setBrowserView(connectionId, 'files');
+      if (detail.isDirectory === true) {
+        navigateTo(detail.path);
+        return;
+      }
+      const targetPath = detail.path;
+      const fileName = targetPath.split('/').filter(Boolean).pop() || targetPath;
+      const matched = files.find((item) => item.path === targetPath);
+      if (matched) {
+        setBrowserSelection(connectionId, matched.path);
+        handleItemDoubleClick(matched);
+        return;
+      }
+      const parentDir = detail.parentDir || (targetPath.includes('/') ? (targetPath.slice(0, targetPath.lastIndexOf('/')) || '/') : currentPath);
+      if (parentDir !== currentPath) {
+        navigateTo(parentDir);
+      }
+      // 先查询父目录真实条目（拿到真实 size 和 isDirectory，确保大文件自动走分块查看器，也避免不存在文件误弹窗）
+      void (async () => {
+        try {
+          const res = await window.electronAPI?.listDirectory?.(connectionId, parentDir);
+          if (res?.success && Array.isArray(res.data?.files)) {
+            const found = res.data.files.find((item) => item.path === targetPath || item.name === fileName);
+            if (found) {
+              setBrowserSelection(connectionId, found.path);
+              handleItemDoubleClick(found);
+              return;
+            }
+          }
+        } catch {
+          // 忽略探测异常，保持已跳转至父目录
+        }
+      })();
+    };
+    window.addEventListener('aissh:open-remote-file', handleOpenRemoteFile);
+    return () => window.removeEventListener('aissh:open-remote-file', handleOpenRemoteFile);
+  }, [connectionId, currentPath, files, isLive, navigateTo, setBrowserSelection, setBrowserView]);
 
   // 工具栏「更多」菜单：点击外部或 Esc 关闭
   useEffect(() => {
@@ -1853,12 +1931,12 @@ export function FileTransfer({ connectionId, isLive }: FileTransferProps) {
       </div>
 
       {activeView === 'files' && (
-        <div className="flex items-center gap-1 border-b border-[color-mix(in_srgb,var(--border-color)_76%,transparent)] bg-[color-mix(in_srgb,var(--bg-primary)_66%,var(--bg-secondary))] px-2 py-1 text-sm">
+        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-[color-mix(in_srgb,var(--border-color)_76%,transparent)] bg-[color-mix(in_srgb,var(--bg-primary)_66%,var(--bg-secondary))] px-2 text-sm">
           {pathEditOpen ? (
             pathEditor
           ) : (
             <>
-              <div className="file-path-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+              <div ref={pathScrollRef} className="file-path-scroll flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 <button
                   onClick={() => navigateTo(pathRoot)}
                   onDragOver={(event) => {

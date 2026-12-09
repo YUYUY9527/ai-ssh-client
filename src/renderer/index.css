@@ -2775,6 +2775,7 @@
   .file-transfer-scroll {
     container-type: inline-size;
     container-name: sftp-list;
+    scrollbar-gutter: stable;
   }
 
   .sftp-file-row {

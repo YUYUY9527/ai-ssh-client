@@ -3,7 +3,6 @@ import { Terminal as XTerm } from '@xterm/xterm';
 import { SearchAddon } from '@xterm/addon-search';
 import { AlertCircle, ChevronDown, ChevronUp, Clock3, Download, Search, Terminal as TerminalIcon, Upload, WifiOff, X } from 'lucide-react';
 import { useSessionStore } from '../useSessionStore';
-import { useTheme } from '../../hooks/useTheme';
 import { useI18n } from '../../i18n';
 import { useSftpTransferStore } from '../../store/useSftpTransferStore';
 import { useAgentStore } from '../../store/useAgentStore';
@@ -64,6 +63,12 @@ import {
   applyTerminalHighlights,
   compileHighlightRules,
 } from './terminal-highlight';
+import { applyTerminalLsColorize } from './terminal-ls-colorize';
+import {
+  resolveClickedTerminalPath,
+  resolveHistoricalLineCwd,
+  type TerminalPathLinkActivation,
+} from './terminal-path-links';
 import {
   ZMODEM_CANCEL_SEQUENCE,
   detectZmodemSequence,
@@ -204,10 +209,10 @@ export function TerminalView({
 
   const runtimeSettings = resolveTerminalRuntimeSettings(settings);
 
-  // 如果没有传入 theme，则使用 useTheme hook
-  const { theme: hookTheme } = useTheme();
   const { t } = useI18n();
-  const theme = themeProp ?? hookTheme;
+  // 禁止在会话级组件内调用 useTheme()：每次切标签重新挂载时它会用 DEFAULT_SETTINGS 覆盖全局字体/主题 CSS 变量，
+  // 导致整个界面文字瞬间缩小又放大抖动；主题由顶层 AppController 通过 props 传入。
+  const theme = themeProp ?? settings?.theme ?? 'dark';
   const agentTaskId = useAgentStore((state) => state.currentTask?.id || null);
 
   useEffect(() => {
@@ -461,6 +466,11 @@ export function TerminalView({
     [],
   );
 
+  const isTerminalVisible = useCallback(
+    () => Boolean(terminalRef.current && terminalRef.current.offsetParent !== null),
+    [],
+  );
+
   const {
     closeSearch,
     searchNext,
@@ -475,6 +485,7 @@ export function TerminalView({
     searchAddonRef,
     setFontSize: setFontSizeAndPersist,
     isAlternateScreenActive,
+    isTerminalVisible,
   });
 
   const handlePasteSelectedToAI = useCallback((text: string) => {
@@ -505,6 +516,69 @@ export function TerminalView({
     recordPastedInput,
   });
 
+  const handleTerminalPathClick = useCallback((match: TerminalPathLinkActivation) => {
+    if (!liveConnectionId) return;
+    const connectionId = liveConnectionId;
+    const outputKey = sessionId || connectionId;
+
+    void (async () => {
+      let currentCwd = '';
+      const promptHint = (match.promptDirHint || '').trim();
+      const promptHintIsAbsolute = promptHint === '~'
+        || promptHint.startsWith('~/')
+        || promptHint.startsWith('/');
+      if (!match.path.startsWith('/') && !match.path.startsWith('~') && !promptHintIsAbsolute) {
+        try {
+          const probe = window.electronAPI?.sshProbePwd;
+          if (probe && xtermRef.current?.buffer.active.type !== 'alternate') {
+            const result = await probe(connectionId);
+            if (result.success && result.data?.cwd?.trim()) {
+              currentCwd = result.data.cwd.trim();
+              useSessionStore.getState().setSessionCwd(connectionId, normalizeHistoryPath(currentCwd));
+            }
+          }
+        } catch {
+          // 回退本地 cwd
+        }
+        if (!currentCwd) {
+          const storeOutput = useSessionStore.getState().outputs[outputKey] || '';
+          const tracking = getCwdTrackingSnapshot();
+          const xtermOutput = serializeXtermBuffer(xtermRef.current);
+          currentCwd = resolveTransferOpenPath({
+            livePromptCwd: extractCwdFromTerminalOutput(xtermOutput)
+              || extractCwdFromTerminalOutput(tracking.outputTail)
+              || extractCwdFromTerminalOutput(storeOutput),
+            shellCwd: shellState?.cwd?.trim(),
+            sessionCwd: (useSessionStore.getState().sessions[connectionId]?.cwd || tracking.cwd || '').trim(),
+            browserPath: useSftpTransferStore.getState().browserByConnection[connectionId]?.remotePath,
+            fallbackPath: DEFAULT_REMOTE_PATH,
+          });
+        }
+      }
+
+      const effectiveCwd = resolveHistoricalLineCwd(match.promptDirHint, currentCwd);
+      const fullPath = resolveClickedTerminalPath(match.path, effectiveCwd);
+      const targetDir = match.isDirectory === true
+        ? fullPath
+        : fullPath.includes('/')
+          ? (fullPath.slice(0, fullPath.lastIndexOf('/')) || '/')
+          : DEFAULT_REMOTE_PATH;
+
+      useSftpTransferStore.getState().requestBrowserPath(connectionId, targetDir);
+      useWorkspaceStore.getState().setSftpSidebarOpen(true);
+
+      // 通知 FileTransfer 组件定位或直接打开预览/编辑
+      window.dispatchEvent(new CustomEvent('aissh:open-remote-file', {
+        detail: {
+          connectionId,
+          path: fullPath,
+          parentDir: targetDir,
+          isDirectory: match.isDirectory,
+        },
+      }));
+    })();
+  }, [getCwdTrackingSnapshot, liveConnectionId, sessionId, shellState?.cwd]);
+
   const { renderedOutput, setRenderedOutput, consumeShellIntegration } = useXtermInstance({
     copyTerminalSelectionToClipboard,
     fontSize,
@@ -524,6 +598,7 @@ export function TerminalView({
     terminalTheme,
     xtermRef,
     onShellIntegrationStateChange: handleShellIntegrationStateChange,
+    onPathLinkClick: handleTerminalPathClick,
   });
 
   const scheduleProgressWrapRelease = useCallback(() => {
@@ -560,9 +635,10 @@ export function TerminalView({
       return;
     }
     const isAlt = term.buffer.active.type === 'alternate';
+    const lsColored = applyTerminalLsColorize(chunk, isAlt);
     const highlighted = compiledHighlightRules.length > 0
-      ? applyTerminalHighlights(chunk, compiledHighlightRules, isAlt)
-      : chunk;
+      ? applyTerminalHighlights(lsColored, compiledHighlightRules, isAlt)
+      : lsColored;
     const guarded = guardCarriageReturnProgress(highlighted, progressWrapStateRef.current);
     if (onWritten) {
       term.write(guarded, onWritten);

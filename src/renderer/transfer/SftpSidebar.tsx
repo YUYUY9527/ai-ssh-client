@@ -107,7 +107,7 @@ export function SftpSidebar({
       />
 
       {hasSessions ? (
-        <>
+        <div className="relative min-h-0 flex-1">
           {sessions!.map((session) => {
             const isCurrent = session.id === connectionId;
             return (
@@ -117,7 +117,14 @@ export function SftpSidebar({
                 container={session.overlayContainer}
                 isActive={isCurrent}
               >
-                <div className={isCurrent ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+                <div
+                  aria-hidden={!isCurrent}
+                  className={
+                    isCurrent
+                      ? 'visible pointer-events-auto absolute inset-0 z-raised flex min-h-0 flex-col'
+                      : 'invisible pointer-events-none absolute inset-0 z-base flex min-h-0 flex-col'
+                  }
+                >
                   <SftpBrowser
                     connectionId={session.id}
                     isLive={session.isLive}
@@ -128,12 +135,12 @@ export function SftpSidebar({
             );
           })}
           {!connectionId && (
-            <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-sm text-fg-muted">
+            <div className="absolute inset-0 z-raised flex flex-col items-center justify-center gap-2 px-6 text-center text-sm text-fg-muted">
               <FolderX className="h-6 w-6 text-fg-subtle" />
               <p>{t('fileTransfer.noConnection')}</p>
             </div>
           )}
-        </>
+        </div>
       ) : connectionId ? (
         <SftpBrowser
           connectionId={connectionId}

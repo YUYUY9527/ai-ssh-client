@@ -105,20 +105,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (initialOutput) {
       applyRemoteOutputBuffer(connection.id, initialOutput);
     } else if (window.electronAPI.sshGetOutputBuffer) {
-      // 兜底再拉一次缓冲（慢 MOTD / 重挂）
-      try {
-        const bufferResult = await window.electronAPI.sshGetOutputBuffer(connection.id);
-        if (bufferResult.success && bufferResult.data?.data) {
-          applyRemoteOutputBuffer(connection.id, bufferResult.data.data);
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    // 同步真实终端尺寸，避免 shell 按默认 cols 绘制后前端才 fit
-    if (typeof cols === 'number' && typeof rows === 'number' && cols > 0 && rows > 0) {
-      void window.electronAPI.sshResize(connection.id, cols, rows);
+      // 慢 MOTD 场景异步兜底拉取，不阻塞连接就绪状态切换
+      void window.electronAPI.sshGetOutputBuffer(connection.id)
+        .then((bufferResult) => {
+          if (bufferResult.success && bufferResult.data?.data) {
+            applyRemoteOutputBuffer(connection.id, bufferResult.data.data);
+          }
+        })
+        .catch(() => {});
     }
 
     return true;

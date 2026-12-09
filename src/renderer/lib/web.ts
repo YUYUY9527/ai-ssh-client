@@ -1304,7 +1304,8 @@ async function requestSshConnect(
   rows?: number,
   settings?: AppSettings,
 ): Promise<IPCResult<SSHConnectResult>> {
-  await ensureEventsConnected();
+  // 与建连请求并行拉起事件 WS（不串行阻塞首包握手），首包由响应里的 initialOutput 补偿
+  void ensureEventsConnected().catch(() => {});
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), SSH_CONNECT_HTTP_TIMEOUT_MS);
   try {

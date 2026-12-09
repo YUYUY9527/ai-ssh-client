@@ -278,8 +278,27 @@ export function AppController() {
     setActiveSession(connectionId);
     useAgentStore.getState().setActiveConnection(connectionId);
 
-    // 执行连接并检查返回值（初始 PTY 尺寸会被 Terminal 组件的 fit() 立即覆盖）
-    const success = await connect(fullConnection, 200, 50, settings);
+    // 建连前按当前视口估算接近真实的初始 PTY 行列数，减少连上后的二次重排与多余 resize
+    const estimateInitialTerminalSize = (): { cols: number; rows: number } => {
+      if (typeof window === 'undefined') return { cols: 120, rows: 32 };
+      const fontSize = Math.max(10, Math.min(28, Number(settings?.fontSize) || 14));
+      const mainEl = document.querySelector('.app-main') as HTMLElement | null;
+      const sidebarWidth = useWorkspaceStore.getState().isSftpSidebarOpen
+        ? useWorkspaceStore.getState().sftpSidebarWidth
+        : 0;
+      const availWidth = Math.max(320, (mainEl?.clientWidth || window.innerWidth) - sidebarWidth - 28);
+      const availHeight = Math.max(200, (mainEl?.clientHeight || (window.innerHeight - 110)) - 44);
+      const charWidth = fontSize * 0.6;
+      const lineHeight = fontSize * 1.28;
+      return {
+        cols: Math.max(40, Math.min(300, Math.floor(availWidth / charWidth))),
+        rows: Math.max(12, Math.min(120, Math.floor(availHeight / lineHeight))),
+      };
+    };
+    const { cols: initCols, rows: initRows } = estimateInitialTerminalSize();
+
+    // 执行连接并检查返回值
+    const success = await connect(fullConnection, initCols, initRows, settings);
     markSessionConnectResult(connectionId, success);
 
     // 根据连接结果更新标签页状态
@@ -571,7 +590,17 @@ export function AppController() {
       });
       setActiveSession(newConnectionId);
 
-      const result = await window.electronAPI.sshConnect(newConnection, 200, 50, settings);
+      const copyFontSize = Math.max(10, Math.min(28, Number(settings?.fontSize) || 14));
+      const copyMain = typeof document !== 'undefined'
+        ? (document.querySelector('.app-main') as HTMLElement | null)
+        : null;
+      const copyCols = typeof window !== 'undefined'
+        ? Math.max(40, Math.min(300, Math.floor(Math.max(320, (copyMain?.clientWidth || window.innerWidth) - 28) / (copyFontSize * 0.6))))
+        : 120;
+      const copyRows = typeof window !== 'undefined'
+        ? Math.max(12, Math.min(120, Math.floor(Math.max(200, (copyMain?.clientHeight || (window.innerHeight - 110)) - 44) / (copyFontSize * 1.28))))
+        : 32;
+      const result = await window.electronAPI.sshConnect(newConnection, copyCols, copyRows, settings);
       markSessionConnectResult(newConnectionId, result.success, result.success ? undefined : result.error);
       setOpenTabs(prev => prev.map(tab =>
         tab.id === newConnectionId

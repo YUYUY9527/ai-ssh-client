@@ -15,6 +15,8 @@ interface TerminalSearchOptions {
   setFontSize: Dispatch<SetStateAction<number>>;
   /** 当前终端是否处于全屏程序（vim/nano）的 alternate screen：是则不劫持 Ctrl+F。 */
   isAlternateScreenActive?: () => boolean;
+  /** 当前终端是否处于可见激活态：隐藏保活标签页不响应全局快捷键。 */
+  isTerminalVisible?: () => boolean;
 }
 
 /** Manages terminal search state and global search/font keyboard shortcuts. */
@@ -24,12 +26,16 @@ export function useTerminalSearch({
   searchAddonRef,
   setFontSize,
   isAlternateScreenActive,
+  isTerminalVisible,
 }: TerminalSearchOptions) {
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isTerminalVisible && !isTerminalVisible()) {
+        return;
+      }
       if (event.ctrlKey && event.key === 'f') {
         // vim/nano 等全屏程序里 ^F 是翻页/前移：不劫持，放行给远端。
         if (isAlternateScreenActive?.()) {
@@ -56,7 +62,7 @@ export function useTerminalSearch({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isAlternateScreenActive, maxFontSize, minFontSize, setFontSize, showSearch]);
+  }, [isAlternateScreenActive, isTerminalVisible, maxFontSize, minFontSize, setFontSize, showSearch]);
 
   useEffect(() => {
     if (searchAddonRef.current && searchQuery) {
