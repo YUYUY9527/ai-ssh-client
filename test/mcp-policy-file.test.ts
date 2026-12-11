@@ -104,16 +104,18 @@ describe('mcp policy file', () => {
   });
 
   it('validates localRoots and limits.maxTransferBytes', () => {
+    expect(createDefaultPolicy().limits.maxTransferBytes).toBe(512 * 1024 * 1024);
     const policy = normalizePolicy({
       allowWrite: true,
       localRoots: ['/tmp/share'],
-      limits: { maxTransferBytes: 10 * 1024 * 1024 },
+      limits: { maxTransferBytes: 2 * 1024 * 1024 * 1024 },
     });
     expect(policy.allowWrite).toBe(true);
     expect(policy.localRoots).toEqual(['/tmp/share']);
-    expect(policy.limits.maxTransferBytes).toBe(10 * 1024 * 1024);
+    expect(policy.limits.maxTransferBytes).toBe(2 * 1024 * 1024 * 1024);
 
     expect(() => normalizePolicy({ localRoots: [''] })).toThrow(/localRoots\[0\]/);
     expect(() => normalizePolicy({ limits: { maxTransferBytes: 512 } })).toThrow(/limits\.maxTransferBytes/);
+    expect(() => normalizePolicy({ limits: { maxTransferBytes: 11 * 1024 * 1024 * 1024 } })).toThrow(/limits\.maxTransferBytes/);
   });
 });

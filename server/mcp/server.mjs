@@ -195,7 +195,7 @@ export function createAiSshMcpServer(services) {
     description:
       '通过 SFTP 上传文件到远端（支持二进制与大文件并发流水上传），返回字节数、SHA-256 校验和与耗时。'
       + '需开启 allowWrite（或 MCP_ALLOW_WRITE=1）并受连接目录白名单与本机 localRoots 约束。'
-      + 'local_path（流式读取本机文件，默认上限 50MB）与 content_base64（内联 Base64，上限 4MB，适合远程 HTTP 客户端）二选一。'
+      + 'local_path（流式读取本机文件，默认上限 512MB，可在 Web 设置 → MCP 调至最高 10GB）与 content_base64（内联 Base64，上限 4MB，适合远程 HTTP 客户端）二选一。'
       + '默认 overwrite=false 防止误覆盖。',
     inputSchema: {
       connection_id: connectionIdSchema,
@@ -218,7 +218,7 @@ export function createAiSshMcpServer(services) {
     title: '从远端下载文件',
     description:
       '通过 SFTP 下载远端文件（支持二进制与大文件并发流水下载），返回字节数、SHA-256 校验和与耗时。'
-      + '传入 local_path 时流式下载并原子落盘到本机（默认上限 50MB，默认 overwrite=false 防误覆盖）；'
+      + '传入 local_path 时流式下载并原子落盘到本机（默认上限 512MB，可在 Web 设置 → MCP 调至最高 10GB，默认 overwrite=false 防误覆盖）；'
       + '不传 local_path 时直接返回 contentBase64（内联上限 4MB，适合远程 HTTP 客户端）。受远端目录白名单与本机 localRoots 约束。',
     inputSchema: {
       connection_id: connectionIdSchema,

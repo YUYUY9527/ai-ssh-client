@@ -539,6 +539,20 @@ export function McpSettings({ footerContainer }: { footerContainer: HTMLDivEleme
               <span>KB</span>
             </div>
           </div>
+          <div className="mcp-limit-field">
+            <label className="industrial-field-label" htmlFor="mcp-limit-transfer">{t('settings.mcp.limitTransferBytes')}</label>
+            <div className="mcp-number-control">
+              <NumberField
+                id="mcp-limit-transfer"
+                label={t('settings.mcp.limitTransferBytes')}
+                value={Math.max(1, Math.round((draft.limits.maxTransferBytes ?? 512 * 1024 * 1024) / (1024 * 1024)))}
+                min={1}
+                max={10 * 1024}
+                onChange={(value) => updateLimit('maxTransferBytes', value * 1024 * 1024)}
+              />
+              <span>MB</span>
+            </div>
+          </div>
         </div>
       </section>
 

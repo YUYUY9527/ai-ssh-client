@@ -24,7 +24,7 @@ const LIMIT_BOUNDS = Object.freeze({
   execTimeoutMs: { default: 30_000, min: 1000, max: 300_000 },
   maxCommandChars: { default: 8_192, min: 128, max: 65_536 },
   maxReadBytes: { default: 256 * 1024, min: 1024, max: 1024 * 1024 },
-  maxTransferBytes: { default: 50 * 1024 * 1024, min: 1024, max: 512 * 1024 * 1024 },
+  maxTransferBytes: { default: 512 * 1024 * 1024, min: 1024, max: 10 * 1024 * 1024 * 1024 },
 });
 
 const POLICY_KEYS = [

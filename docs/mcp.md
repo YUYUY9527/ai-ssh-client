@@ -19,8 +19,8 @@
 | `sftp_stat` | 是 | 查看单个路径的属性，不读内容；支持 `follow_symlinks=false` 使用 `lstat` 检查符号链接本身。 |
 | `sftp_read_text` | 是 | 读取远端 UTF-8 文本文件，默认上限 256 KB；支持 `start_line`/`end_line` 按行读取或 `tail_lines` 从大文件尾部截取读取末尾 N 行。 |
 | `sftp_write_text` | **否** | 写入远端 UTF-8 文本文件（支持 `dry_run` 返回 unified diff、`overwrite`、`create_dirs`、`mode`）；需开启 `allowWrite`（或 `MCP_ALLOW_WRITE=1`）并受目录白名单约束。 |
-| `sftp_upload` | **否** | 上传本地文件（`local_path` 流式并发上传，默认上限 50 MB）或内联 Base64（`content_base64`，上限 4 MB）到远端，返回 SHA-256 校验和；默认 `overwrite=false`，支持 `create_dirs`、`mode`，需开启 `allowWrite`。 |
-| `sftp_download` | 是 | 从远端下载文件（支持二进制与并发流水传输）：传 `local_path` 流式原子落盘（默认上限 50 MB，默认 `overwrite=false`），省略 `local_path` 返回 `contentBase64`（上限 4 MB），返回 SHA-256 校验和。 |
+| `sftp_upload` | **否** | 上传本地文件（`local_path` 流式并发上传，默认上限 512 MB，可在页面调至最高 10 GB）或内联 Base64（`content_base64`，上限 4 MB）到远端，返回 SHA-256 校验和；默认 `overwrite=false`，支持 `create_dirs`、`mode`，需开启 `allowWrite`。 |
+| `sftp_download` | 是 | 从远端下载文件（支持二进制与并发流水传输）：传 `local_path` 流式原子落盘（默认上限 512 MB，可在页面调至最高 10 GB，默认 `overwrite=false`），省略 `local_path` 返回 `contentBase64`（上限 4 MB），返回 SHA-256 校验和。 |
 | `ssh_exec` | **否** | 在连接上执行一条非交互命令（SSH `exec` 通道，不分配 PTY），返回 stdout/stderr/exitCode；支持 `cwd` 指定工作目录与 `max_output_bytes`。默认只读；可在 Web 设置 → MCP 里按连接开启，或设 `MCP_ALLOW_EXEC=1`。 |
 
 MCP 只认**配置里已保存的连接**，不能由 agent 临时指定主机或凭据。这样既避免把凭据库变成任意转发代理，也让「agent 能连哪台机器」始终由人在界面里决定。
@@ -186,7 +186,7 @@ Claude Code / Cursor 等客户端同理，填 URL 与 `Authorization` 头即可�
 | `MCP_MAX_OUTPUT_BYTES` | `262144` | 单次命令 stdout+stderr 的合计上限（1 KB – 4 MB）。 |
 | `MCP_EXEC_TIMEOUT_MS` | `30000` | 命令默认超时（1 s – 300 s）。 |
 | `MCP_MAX_READ_BYTES` | `262144` | `sftp_read_text` 默认/上限（1 KB – 1 MB）。 |
-| `MCP_MAX_TRANSFER_BYTES` | `52428800` | `sftp_upload` / `sftp_download` 单文件传输上限（默认 50 MB，范围 1 KB – 512 MB；内联 Base64 额外受 4 MB 封顶）。 |
+| `MCP_MAX_TRANSFER_BYTES` | `536870912` | `sftp_upload` / `sftp_download` 单文件传输上限（默认 512 MB，范围 1 KB – 10 GB，可在 Web 设置 → MCP 直接调整；内联 Base64 额外受 4 MB 封顶）。 |
 | `MCP_LOCAL_ROOTS` | 空 | 本机目录白名单（JSON 字符串数组或系统路径分隔符分隔），限制 `sftp_upload`/`sftp_download` 的 `local_path` 范围；未配置时仍始终禁止直接读写 MCP 数据目录。 |
 | `MCP_MAX_COMMAND_CHARS` | `8192` | 单条命令最大长度。 |
 | `MCP_DENY_PATTERNS` | 空 | JSON 字符串数组，**追加**到内置黑名单；内置规则不能关闭。 |
