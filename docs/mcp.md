@@ -12,14 +12,16 @@
 
 | 工具 | 只读 | 说明 |
 |---|---|---|
-| `list_connections` | 是 | 列出已保存连接：id、名称、主机、端口、用户名、认证方式、指纹是否已信任。不含任何密码/私钥。 |
-| `get_server_info` | 是 | 版本、数据目录、当前策略（执行是否开启、超时/输出上限）、审计日志位置。 |
-| `test_connection` | 是 | 用保存的凭据连接并执行固定探测命令 `echo`，返回延迟和本次收到的主机指纹。 |
-| `sftp_list` | 是 | 列远端目录（类型、大小、权限、mtime），最多 1000 项。 |
-| `sftp_stat` | 是 | 查看单个路径的属性，不读内容。 |
-| `sftp_read_text` | 是 | 读取远端 UTF-8 文本文件，默认上限 256 KB。 |
-| `sftp_write_text` | **否** | 写入远端 UTF-8 文本文件（支持 `dry_run` 返回 unified diff 预览）；需显式开启 `allowWrite`（或 `MCP_ALLOW_WRITE=1`）并受目录白名单约束。 |
-| `ssh_exec` | **否** | 在连接上执行一条非交互命令（SSH `exec` 通道，不分配 PTY），返回 stdout/stderr/exitCode。默认只读；可在 Web 设置 → MCP 里按连接开启，或设 `MCP_ALLOW_EXEC=1`。 |
+| `list_connections` | 是 | 列出已保存连接：id、名称、主机、端口、用户名、认证方式、指纹是否已信任、执行/写入权限与目录约束；支持 `query` 关键字筛选。不含任何密码/私钥。 |
+| `get_server_info` | 是 | 版本、数据目录、当前策略（执行/写入是否开启、超时/输出/传输上限、本机目录约束）、审计日志位置。 |
+| `test_connection` | 是 | 用保存的凭据连接并执行固定探测命令 `echo`，返回延迟、本次收到的主机指纹及该连接权限模式。 |
+| `sftp_list` | 是 | 列远端目录（类型、大小、权限、mtime），自动跳过 `.`/`..`；支持 `filter`（子串或 `*`/`?` 通配符）、`include_hidden`、`limit`（最多 1000 项）。 |
+| `sftp_stat` | 是 | 查看单个路径的属性，不读内容；支持 `follow_symlinks=false` 使用 `lstat` 检查符号链接本身。 |
+| `sftp_read_text` | 是 | 读取远端 UTF-8 文本文件，默认上限 256 KB；支持 `start_line`/`end_line` 按行读取或 `tail_lines` 从大文件尾部截取读取末尾 N 行。 |
+| `sftp_write_text` | **否** | 写入远端 UTF-8 文本文件（支持 `dry_run` 返回 unified diff、`overwrite`、`create_dirs`、`mode`）；需开启 `allowWrite`（或 `MCP_ALLOW_WRITE=1`）并受目录白名单约束。 |
+| `sftp_upload` | **否** | 上传本地文件（`local_path` 流式并发上传，默认上限 50 MB）或内联 Base64（`content_base64`，上限 4 MB）到远端，返回 SHA-256 校验和；默认 `overwrite=false`，支持 `create_dirs`、`mode`，需开启 `allowWrite`。 |
+| `sftp_download` | 是 | 从远端下载文件（支持二进制与并发流水传输）：传 `local_path` 流式原子落盘（默认上限 50 MB，默认 `overwrite=false`），省略 `local_path` 返回 `contentBase64`（上限 4 MB），返回 SHA-256 校验和。 |
+| `ssh_exec` | **否** | 在连接上执行一条非交互命令（SSH `exec` 通道，不分配 PTY），返回 stdout/stderr/exitCode；支持 `cwd` 指定工作目录与 `max_output_bytes`。默认只读；可在 Web 设置 → MCP 里按连接开启，或设 `MCP_ALLOW_EXEC=1`。 |
 
 MCP 只认**配置里已保存的连接**，不能由 agent 临时指定主机或凭据。这样既避免把凭据库变成任意转发代理，也让「agent 能连哪台机器」始终由人在界面里决定。
 
@@ -178,11 +180,14 @@ Claude Code / Cursor 等客户端同理，填 URL 与 `Authorization` 头即可�
 | `AI_SSH_DATA_DIR` | 仓库下 `data/` | 配置与密钥所在目录；也接受 `DATA_DIR`。 |
 | `WEB_AUTH_PASSWORD` | 无 | 与 Web 网关一致；设置后用它派生凭据解密密钥。 |
 | `MCP_ALLOW_EXEC` | `0` | `1/true/yes/on` 时开放 `ssh_exec`；显式设置时覆盖策略文件的 `defaultMode`（连接级配置仍优先）。 |
+| `MCP_ALLOW_WRITE` | `0` | `1/true/yes/on` 时开放 `sftp_write_text` 与 `sftp_upload`；显式设置时覆盖策略文件的 `allowWrite`。 |
 | `MCP_POLICY_FILE` | `<dataDir>/mcp-policy.json` | 策略文件路径；相对路径按数据目录解析。 |
 | `MCP_TRUST_ON_FIRST_USE` | `0` | `1` 时自动信任**首次**连接的主机；密钥变更仍然拒绝。 |
 | `MCP_MAX_OUTPUT_BYTES` | `262144` | 单次命令 stdout+stderr 的合计上限（1 KB – 4 MB）。 |
 | `MCP_EXEC_TIMEOUT_MS` | `30000` | 命令默认超时（1 s – 300 s）。 |
 | `MCP_MAX_READ_BYTES` | `262144` | `sftp_read_text` 默认/上限（1 KB – 1 MB）。 |
+| `MCP_MAX_TRANSFER_BYTES` | `52428800` | `sftp_upload` / `sftp_download` 单文件传输上限（默认 50 MB，范围 1 KB – 512 MB；内联 Base64 额外受 4 MB 封顶）。 |
+| `MCP_LOCAL_ROOTS` | 空 | 本机目录白名单（JSON 字符串数组或系统路径分隔符分隔），限制 `sftp_upload`/`sftp_download` 的 `local_path` 范围；未配置时仍始终禁止直接读写 MCP 数据目录。 |
 | `MCP_MAX_COMMAND_CHARS` | `8192` | 单条命令最大长度。 |
 | `MCP_DENY_PATTERNS` | 空 | JSON 字符串数组，**追加**到内置黑名单；内置规则不能关闭。 |
 | `MCP_ALLOW_PATTERNS` | 空 | JSON 字符串数组；非空时每个命令片段都必须命中至少一条。 |
@@ -327,6 +332,5 @@ npx vitest run mcp
 
 ## 9. 后续可做
 
-- SFTP 写入/上传/下载（需要单独的设计：是否允许覆盖、写到哪些目录、如何回滚）
 - 桌面端 Rust MCP 端点（才能复用钥匙串凭据与应用内会话）
-- 更细的授权（例如按连接限制可执行命令前缀、可访问目录范围）
+- 目录打包上传/下载（目前 `sftp_upload` / `sftp_download` 针对单文件）

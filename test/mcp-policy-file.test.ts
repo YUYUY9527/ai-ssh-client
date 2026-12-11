@@ -96,5 +96,24 @@ describe('mcp policy file', () => {
       MCP_POLICY_FILE: '/tmp/x.json',
       UNRELATED: '1',
     })).toEqual(['MCP_ALLOW_EXEC', 'MCP_AUDIT']);
+    expect(overriddenEnvVars({
+      MCP_ALLOW_WRITE: '1',
+      MCP_MAX_TRANSFER_BYTES: '1048576',
+      MCP_LOCAL_ROOTS: '/tmp',
+    })).toEqual(['MCP_ALLOW_WRITE', 'MCP_MAX_TRANSFER_BYTES', 'MCP_LOCAL_ROOTS']);
+  });
+
+  it('validates localRoots and limits.maxTransferBytes', () => {
+    const policy = normalizePolicy({
+      allowWrite: true,
+      localRoots: ['/tmp/share'],
+      limits: { maxTransferBytes: 10 * 1024 * 1024 },
+    });
+    expect(policy.allowWrite).toBe(true);
+    expect(policy.localRoots).toEqual(['/tmp/share']);
+    expect(policy.limits.maxTransferBytes).toBe(10 * 1024 * 1024);
+
+    expect(() => normalizePolicy({ localRoots: [''] })).toThrow(/localRoots\[0\]/);
+    expect(() => normalizePolicy({ limits: { maxTransferBytes: 512 } })).toThrow(/limits\.maxTransferBytes/);
   });
 });

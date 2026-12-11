@@ -24,12 +24,14 @@ const LIMIT_BOUNDS = Object.freeze({
   execTimeoutMs: { default: 30_000, min: 1000, max: 300_000 },
   maxCommandChars: { default: 8_192, min: 128, max: 65_536 },
   maxReadBytes: { default: 256 * 1024, min: 1024, max: 1024 * 1024 },
+  maxTransferBytes: { default: 50 * 1024 * 1024, min: 1024, max: 512 * 1024 * 1024 },
 });
 
 const POLICY_KEYS = [
   'defaultMode',
   'trustOnFirstUse',
   'allowWrite',
+  'localRoots',
   'connections',
   'connectionRoots',
   'connectionCommandPrefixes',
@@ -44,11 +46,14 @@ const LIMIT_KEYS = Object.keys(LIMIT_BOUNDS);
 /** 与策略行为相关、且会被环境变量覆盖的变量名，供 UI 提示。 */
 const POLICY_ENV_VARS = [
   'MCP_ALLOW_EXEC',
+  'MCP_ALLOW_WRITE',
   'MCP_TRUST_ON_FIRST_USE',
   'MCP_MAX_OUTPUT_BYTES',
   'MCP_EXEC_TIMEOUT_MS',
   'MCP_MAX_COMMAND_CHARS',
   'MCP_MAX_READ_BYTES',
+  'MCP_MAX_TRANSFER_BYTES',
+  'MCP_LOCAL_ROOTS',
   'MCP_AUDIT',
 ];
 
@@ -153,6 +158,9 @@ function normalizePolicy(input) {
   }
   if (source.allowWrite !== undefined) {
     policy.allowWrite = validateBoolean(source.allowWrite, 'allowWrite');
+  }
+  if (source.localRoots !== undefined) {
+    policy.localRoots = validateStringArray(source.localRoots, 'localRoots', { maxItems: 50, maxLength: 1024 });
   }
 
   if (source.connectionRoots !== undefined) {

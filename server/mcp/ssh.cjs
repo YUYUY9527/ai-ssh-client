@@ -99,6 +99,28 @@ function describeAttributes(attrs) {
   };
 }
 
+/** 将 ssh2/SFTP 常见数字状态码映射为可读错误码，方便 agent 区分处理。 */
+function normalizeSftpError(error, remotePath = '') {
+  if (!error) {
+    return toolError('SFTP 操作失败', 'sftp-error');
+  }
+  if (typeof error.code === 'string' && error.code !== 'ERR_GENERIC') {
+    return error;
+  }
+  const suffix = remotePath ? `（${remotePath}）` : '';
+  const message = error instanceof Error ? error.message : String(error);
+  if (error.code === 2 || /no such file/i.test(message)) {
+    return toolError(`远端路径不存在${suffix}：${message}`, 'sftp-not-found');
+  }
+  if (error.code === 3 || /permission denied/i.test(message)) {
+    return toolError(`远端权限不足${suffix}：${message}`, 'sftp-permission-denied');
+  }
+  if (error.code === 4) {
+    return toolError(`SFTP 操作失败${suffix}：${message}`, 'sftp-failure');
+  }
+  return error instanceof Error ? error : toolError(message, 'sftp-error');
+}
+
 /**
  * @param {object} options
  * @param {(connectionId: string) => object} options.getConnection 解析连接（含凭据）
@@ -334,7 +356,7 @@ function createSshPool({
       const protocolPath = sftpProtocolPath(remotePath || '.');
       const entries = await new Promise((resolve, reject) => {
         sftp.readdir(protocolPath, (error, value) => {
-          if (error) reject(error);
+          if (error) reject(normalizeSftpError(error, remotePath));
           else resolve(value || []);
         });
       });
@@ -345,13 +367,18 @@ function createSshPool({
     });
   }
 
-  async function stat(connectionId, remotePath) {
+  async function stat(connectionId, remotePath, { followSymlinks = true } = {}) {
     return withSftp(connectionId, (sftp) => new Promise((resolve, reject) => {
-      sftp.stat(sftpProtocolPath(remotePath || '.'), (error, attrs) => {
-        if (error) reject(error);
+      const method = !followSymlinks && typeof sftp.lstat === 'function' ? 'lstat' : 'stat';
+      sftp[method](sftpProtocolPath(remotePath || '.'), (error, attrs) => {
+        if (error) reject(normalizeSftpError(error, remotePath));
         else resolve(describeAttributes(attrs));
       });
     }));
+  }
+
+  async function lstat(connectionId, remotePath) {
+    return stat(connectionId, remotePath, { followSymlinks: false });
   }
 
   function observedFingerprint(connectionId) {
@@ -374,6 +401,7 @@ function createSshPool({
     withSftp,
     list,
     stat,
+    lstat,
     observedFingerprint,
     closeAll,
   };
@@ -385,4 +413,5 @@ module.exports = {
   createBudget,
   createOutputCollector,
   describeAttributes,
+  normalizeSftpError,
 };

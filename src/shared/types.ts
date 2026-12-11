@@ -479,13 +479,16 @@ export interface McpPolicyLimits {
   execTimeoutMs: number;
   maxCommandChars: number;
   maxReadBytes: number;
+  maxTransferBytes?: number;
 }
 
 export interface McpPolicyConfig {
   defaultMode: McpPolicyMode;
   trustOnFirstUse: boolean;
-  /** 是否允许 MCP 通过 sftp_write_text 写入远端文本文件（默认 false）。 */
+  /** 是否允许 MCP 通过 sftp_write_text / sftp_upload 写入或上传远端文件（默认 false）。 */
   allowWrite?: boolean;
+  /** 限制 sftp_upload / sftp_download 使用 local_path 时可访问的本机目录白名单（留空表示不额外限制，但仍始终禁止访问数据目录）。 */
+  localRoots?: string[];
   /** 按连接 id（或唯一名称）覆盖默认模式。 */
   connections: Record<string, McpPolicyMode>;
   /** 按连接限制 SFTP 允许访问的根目录前缀列表（留空表示不额外限制）。 */

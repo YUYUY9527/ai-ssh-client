@@ -1,4 +1,6 @@
-const posixPath = require('node:path').posix;
+const fs = require('node:fs');
+const path = require('node:path');
+const posixPath = path.posix;
 
 const {
   LIMIT_BOUNDS,
@@ -29,6 +31,8 @@ const HARD_MAX_EXEC_TIMEOUT_MS = LIMIT_BOUNDS.execTimeoutMs.max;
 const DEFAULT_MAX_COMMAND_CHARS = LIMIT_BOUNDS.maxCommandChars.default;
 const DEFAULT_MAX_READ_BYTES = LIMIT_BOUNDS.maxReadBytes.default;
 const HARD_MAX_READ_BYTES = LIMIT_BOUNDS.maxReadBytes.max;
+const DEFAULT_MAX_TRANSFER_BYTES = LIMIT_BOUNDS.maxTransferBytes.default;
+const HARD_MAX_TRANSFER_BYTES = LIMIT_BOUNDS.maxTransferBytes.max;
 
 /** rm 递归删除时视为「不可接受」的目标（含常见等价写法）。 */
 const CRITICAL_RM_TARGETS = new Set([
@@ -94,7 +98,6 @@ const DEFAULT_DENY_PATTERNS = [
   },
 ];
 
-const SHELL_SEGMENT_SEPARATOR = /\r?\n|&&|\|\||;|&/;
 const SHELL_PREFIX_COMMANDS = new Set([
   'sudo', 'doas', 'env', 'nohup', 'time', 'command', 'builtin', 'exec', 'nice', 'ionice', 'stdbuf',
 ]);
@@ -149,6 +152,29 @@ function parsePatternList(value, envName) {
   });
 }
 
+function parseStringListEnv(value, envName) {
+  if (value === undefined || String(value).trim() === '') {
+    return [];
+  }
+  const trimmed = String(value).trim();
+  if (trimmed.startsWith('[')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new Error(`${envName} 必须是 JSON 字符串数组或以 "${path.delimiter}" 分隔的路径列表：${error.message}`);
+    }
+    if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string' || !item.trim())) {
+      throw new Error(`${envName} 必须是非空字符串数组`);
+    }
+    return parsed.map((item) => item.trim());
+  }
+  return trimmed
+    .split(path.delimiter)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
 function parsePolicyEnv(env = process.env, filePolicy = null) {
   const file = normalizePolicy(filePolicy ?? undefined);
 
@@ -185,6 +211,14 @@ function parsePolicyEnv(env = process.env, filePolicy = null) {
       min: LIMIT_BOUNDS.maxReadBytes.min,
       max: LIMIT_BOUNDS.maxReadBytes.max,
     }) ?? file.limits.maxReadBytes,
+    maxTransferBytes: optionalInt(env.MCP_MAX_TRANSFER_BYTES, {
+      envName: 'MCP_MAX_TRANSFER_BYTES',
+      min: LIMIT_BOUNDS.maxTransferBytes.min,
+      max: LIMIT_BOUNDS.maxTransferBytes.max,
+    }) ?? file.limits.maxTransferBytes,
+    localRoots: envIsSet(env, 'MCP_LOCAL_ROOTS')
+      ? parseStringListEnv(env.MCP_LOCAL_ROOTS, 'MCP_LOCAL_ROOTS')
+      : (Array.isArray(file.localRoots) ? [...file.localRoots] : []),
     auditEnabled: envIsSet(env, 'MCP_AUDIT')
       ? String(env.MCP_AUDIT).trim() !== '0'
       : file.audit.enabled,
@@ -209,12 +243,132 @@ function parsePolicyEnv(env = process.env, filePolicy = null) {
   };
 }
 
-/** 按 shell 语句分隔符切段；保留管道（`|`）以便识别 curl | sh。 */
+/** 按 shell 语句分隔符切段（感知引号与转义）；保留单管道（`|`）以便识别 curl | sh。 */
 function splitSegments(command) {
-  return String(command)
-    .split(SHELL_SEGMENT_SEPARATOR)
-    .map((segment) => segment.trim())
-    .filter(Boolean);
+  const input = String(command ?? '');
+  const segments = [];
+  let current = '';
+  let quote = '';
+
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed) {
+      segments.push(trimmed);
+    }
+    current = '';
+  };
+
+  for (let index = 0; index < input.length; index += 1) {
+    const char = input[index];
+    const next = input[index + 1];
+
+    if (quote) {
+      current += char;
+      if (char === '\\' && quote === '"' && index + 1 < input.length) {
+        current += next;
+        index += 1;
+      } else if (char === quote) {
+        quote = '';
+      }
+      continue;
+    }
+
+    if (char === '\\' && index + 1 < input.length) {
+      current += char + next;
+      index += 1;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === '\r' || char === '\n' || char === ';') {
+      flush();
+      continue;
+    }
+    if (char === '&') {
+      // 保留重定向 `>&`、`2>&1`、`&>`，避免把普通重定向误切为后台命令段。
+      const prev = input[index - 1];
+      if (prev === '>' || next === '>') {
+        current += char;
+        continue;
+      }
+      if (next === '&') {
+        index += 1;
+      }
+      flush();
+      continue;
+    }
+    if (char === '|' && next === '|') {
+      index += 1;
+      flush();
+      continue;
+    }
+    current += char;
+  }
+
+  flush();
+  return segments;
+}
+
+/** 按未加引号的管道符（`|` 或 `|&`）切分单条语句里的各个阶段。 */
+function splitPipelineStages(segment) {
+  const input = String(segment ?? '');
+  const stages = [];
+  let current = '';
+  let quote = '';
+
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed) {
+      stages.push(trimmed);
+    }
+    current = '';
+  };
+
+  for (let index = 0; index < input.length; index += 1) {
+    const char = input[index];
+    const next = input[index + 1];
+
+    if (quote) {
+      current += char;
+      if (char === '\\' && quote === '"' && index + 1 < input.length) {
+        current += next;
+        index += 1;
+      } else if (char === quote) {
+        quote = '';
+      }
+      continue;
+    }
+
+    if (char === '\\' && index + 1 < input.length) {
+      current += char + next;
+      index += 1;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === '|') {
+      if (next === '|') {
+        current += '||';
+        index += 1;
+        continue;
+      }
+      if (next === '&') {
+        index += 1;
+      }
+      flush();
+      continue;
+    }
+    current += char;
+  }
+
+  flush();
+  return stages;
 }
 
 /**
@@ -459,8 +613,22 @@ function checkSystemctl(args, commandName = 'systemctl') {
   return null;
 }
 
-/** 单段命令的语义检查；命中返回 { rule, reason }。 */
+/** 单段命令的语义检查（自动展开管道中的每个阶段）；命中返回 { rule, reason }。 */
 function checkSegment(segment, depth = 0) {
+  const stages = splitPipelineStages(segment);
+  if (stages.length > 1) {
+    for (const stage of stages) {
+      const hit = checkSingleCommand(stage, depth);
+      if (hit) {
+        return hit;
+      }
+    }
+    return null;
+  }
+  return checkSingleCommand(stages[0] || '', depth);
+}
+
+function checkSingleCommand(segment, depth = 0) {
   const tokens = stripPrefixes(tokenize(segment));
   if (tokens.length === 0) {
     return null;
@@ -476,11 +644,23 @@ function checkSegment(segment, depth = 0) {
     );
     const nested = flagIndex >= 0 ? args[flagIndex + 1] : '';
     if (nested) {
-      return checkSegment(nested, depth + 1);
+      for (const sub of splitSegments(nested)) {
+        const hit = checkSegment(sub, depth + 1);
+        if (hit) {
+          return hit;
+        }
+      }
+      return null;
     }
   }
   if (depth < 3 && name === 'eval' && args.length > 0) {
-    return checkSegment(args.join(' '), depth + 1);
+    for (const sub of splitSegments(args.join(' '))) {
+      const hit = checkSegment(sub, depth + 1);
+      if (hit) {
+        return hit;
+      }
+    }
+    return null;
   }
 
   if (name === 'rm') {
@@ -541,6 +721,59 @@ function checkSegment(segment, depth = 0) {
   return null;
 }
 
+function resolveCanonicalLocalPath(targetPath) {
+  const resolved = path.resolve(String(targetPath || ''));
+  // 从目标本身逐级向上找到最近存在的真实目录，再拼接剩余子路径，防止通过符号链接父目录越界。
+  const tail = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') {
+        return resolved;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return resolved;
+      }
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function isLocalPathInside(candidate, root) {
+  const compare = (value) => {
+    const normalized = path.resolve(value).replace(/[\\/]+$/, '') || path.parse(path.resolve(value)).root;
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  };
+  const a = compare(candidate);
+  const b = compare(root);
+  if (a === b) {
+    return true;
+  }
+  const sep = b.endsWith(path.sep) ? '' : path.sep;
+  return a.startsWith(`${b}${sep}`);
+}
+
+function hasTraversalSegment(remotePath) {
+  return String(remotePath || '').split('/').includes('..');
+}
+
+function normalizeRemoteForRootCheck(remotePath) {
+  const raw = String(remotePath || '').trim();
+  if (raw === '~' || raw.startsWith('~/')) {
+    return normalizeTarget(raw);
+  }
+  if (raw.startsWith('/')) {
+    const normalized = posixPath.normalize(raw);
+    return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+  }
+  return posixPath.normalize(raw);
+}
+
 function createPolicy(env = process.env, { filePolicy = null } = {}) {
   const config = parsePolicyEnv(env, filePolicy);
   const denyPatterns = config.denyPatterns.map((item) => (
@@ -580,18 +813,31 @@ function createPolicy(env = process.env, { filePolicy = null } = {}) {
     return key ? map[key] : null;
   }
 
+  function rootsFor(connection) {
+    const roots = lookupConnectionMap(config.connectionRoots, connection);
+    return Array.isArray(roots) && roots.length > 0 ? [...roots] : [];
+  }
+
+  function commandPrefixesFor(connection) {
+    const prefixes = lookupConnectionMap(config.connectionCommandPrefixes, connection);
+    return Array.isArray(prefixes) && prefixes.length > 0 ? [...prefixes] : [];
+  }
+
   function checkPathAllowed(remotePath, connection) {
+    const raw = String(remotePath || '').trim();
+    if (raw.includes('\0')) {
+      return { allowed: false, code: 'path-forbidden', reason: '路径包含非法空字节' };
+    }
     const roots = lookupConnectionMap(config.connectionRoots, connection);
     if (!Array.isArray(roots) || roots.length === 0) {
       return { allowed: true };
     }
-    const raw = String(remotePath || '').trim();
-    const norm = raw.startsWith('/') ? posixPath.normalize(raw) : raw;
-    if (norm.includes('..')) {
-      return { allowed: false, code: 'path-forbidden', reason: `路径 ${remotePath} 包含越界遍历` };
+    if (hasTraversalSegment(raw)) {
+      return { allowed: false, code: 'path-forbidden', reason: `路径 "${remotePath}" 包含越界遍历（..）` };
     }
+    const norm = normalizeRemoteForRootCheck(raw);
     const matched = roots.some((root) => {
-      const cleanRoot = String(root).replace(/\/+$/, '') || '/';
+      const cleanRoot = normalizeRemoteForRootCheck(root);
       if (cleanRoot === '/') return norm.startsWith('/');
       return norm === cleanRoot || norm.startsWith(`${cleanRoot}/`);
     });
@@ -603,6 +849,44 @@ function createPolicy(env = process.env, { filePolicy = null } = {}) {
       };
     }
     return { allowed: true };
+  }
+
+  function checkLocalPathAllowed(localPath, { dataDir } = {}) {
+    const raw = String(localPath || '').trim();
+    if (!raw) {
+      return { allowed: false, code: 'invalid-argument', reason: 'local_path 不能为空' };
+    }
+    if (raw.includes('\0')) {
+      return { allowed: false, code: 'local-path-forbidden', reason: 'local_path 包含非法空字节' };
+    }
+    const canonical = resolveCanonicalLocalPath(raw);
+    const configuredRoots = config.localRoots.map((root) => resolveCanonicalLocalPath(root));
+
+    if (configuredRoots.length > 0) {
+      const insideAllowed = configuredRoots.some((root) => isLocalPathInside(canonical, root));
+      if (!insideAllowed) {
+        return {
+          allowed: false,
+          code: 'local-path-forbidden',
+          reason: `本地路径 "${localPath}" 不在允许的本机目录范围内（允许：${config.localRoots.join(', ')}）`,
+        };
+      }
+      return { allowed: true, resolvedPath: canonical };
+    }
+
+    // 未配置 localRoots 时，仍默认保护 MCP 数据目录（凭据配置、密钥、策略与审计日志）。
+    if (dataDir) {
+      const canonicalDataDir = resolveCanonicalLocalPath(dataDir);
+      if (isLocalPathInside(canonical, canonicalDataDir)) {
+        return {
+          allowed: false,
+          code: 'local-path-forbidden',
+          reason: '禁止通过本地文件传输直接读写 MCP 数据目录（包含凭据与策略文件）',
+        };
+      }
+    }
+
+    return { allowed: true, resolvedPath: canonical };
   }
 
   function modeFor(connection) {
@@ -686,17 +970,19 @@ function createPolicy(env = process.env, { filePolicy = null } = {}) {
     const connPrefixes = lookupConnectionMap(config.connectionCommandPrefixes, connection);
     if (Array.isArray(connPrefixes) && connPrefixes.length > 0) {
       for (const segment of splitSegments(text)) {
-        const cleanSeg = segment.trim();
-        const ok = connPrefixes.some((prefix) => {
-          const cleanPrefix = String(prefix).trim();
-          return cleanSeg === cleanPrefix || cleanSeg.startsWith(`${cleanPrefix} `);
-        });
-        if (!ok) {
-          return {
-            allowed: false,
-            code: 'not-allowlisted',
-            reason: `命令片段未命中该连接的命令前缀白名单：${cleanSeg}`,
-          };
+        for (const stage of splitPipelineStages(segment)) {
+          const cleanSeg = stage.trim();
+          const ok = connPrefixes.some((prefix) => {
+            const cleanPrefix = String(prefix).trim();
+            return cleanSeg === cleanPrefix || cleanSeg.startsWith(`${cleanPrefix} `);
+          });
+          if (!ok) {
+            return {
+              allowed: false,
+              code: 'not-allowlisted',
+              reason: `命令片段未命中该连接的命令前缀白名单：${cleanSeg}`,
+            };
+          }
         }
       }
     }
@@ -713,9 +999,14 @@ function createPolicy(env = process.env, { filePolicy = null } = {}) {
     execTimeoutMs: config.execTimeoutMs,
     maxCommandChars: config.maxCommandChars,
     maxReadBytes: config.maxReadBytes,
+    maxTransferBytes: config.maxTransferBytes,
+    localRoots: [...config.localRoots],
     auditEnabled: config.auditEnabled,
     modeFor,
+    rootsFor,
+    commandPrefixesFor,
     checkPathAllowed,
+    checkLocalPathAllowed,
     evaluateCommand,
     /** 测试与文档用：把当前生效的规则暴露出来。 */
     describe() {
@@ -724,11 +1015,13 @@ function createPolicy(env = process.env, { filePolicy = null } = {}) {
         allowWrite: Boolean(config.allowWrite),
         defaultMode: config.defaultMode,
         connections: { ...config.connections },
+        localRoots: [...config.localRoots],
         trustOnFirstUse: config.trustOnFirstUse,
         auditEnabled: config.auditEnabled,
         maxOutputBytes: config.maxOutputBytes,
         execTimeoutMs: config.execTimeoutMs,
         maxReadBytes: config.maxReadBytes,
+        maxTransferBytes: config.maxTransferBytes,
         maxCommandChars: config.maxCommandChars,
         exceptionCount: config.exceptions.length,
         denyRules: denyPatterns.map((pattern) => pattern.id),
@@ -742,7 +1035,9 @@ module.exports = {
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_EXEC_TIMEOUT_MS,
   DEFAULT_MAX_READ_BYTES,
+  DEFAULT_MAX_TRANSFER_BYTES,
   HARD_MAX_EXEC_TIMEOUT_MS,
+  HARD_MAX_TRANSFER_BYTES,
   DEFAULT_DENY_PATTERNS,
   parsePolicyEnv,
   createPolicy,
@@ -750,5 +1045,6 @@ module.exports = {
   // 供单测直接验证分词与语义规则
   tokenize,
   splitSegments,
+  splitPipelineStages,
   checkSegment,
 };

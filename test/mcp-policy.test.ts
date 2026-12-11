@@ -1,8 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
   checkSegment,
   createPolicy,
+  splitPipelineStages,
   splitSegments,
   tokenize,
 } from '../server/mcp/policy.cjs';
@@ -294,7 +298,80 @@ describe('mcp policy', () => {
     expect(splitSegments('ls; echo ok && rm -rf / | cat')).toEqual([
       'ls', 'echo ok', 'rm -rf / | cat',
     ]);
+    // 引号内的分号与重定向 2>&1 不应被误切分
+    expect(splitSegments('echo "a; b" 2>&1')).toEqual(['echo "a; b" 2>&1']);
+    expect(splitPipelineStages('cat "a|b" | grep foo | wc -l')).toEqual([
+      'cat "a|b"', 'grep foo', 'wc -l',
+    ]);
     expect(checkSegment('rm -rf /')).toMatchObject({ rule: 'rm-critical-target' });
     expect(checkSegment('echo rm -rf /')).toBeNull();
+  });
+
+  it('blocks destructive commands hidden behind pipes or multi-statement bash -c', () => {
+    const policy = policyWith();
+    for (const command of [
+      'echo hi | rm -rf /',
+      'yes | mkfs.ext4 /dev/sda1',
+      'bash -c "echo ok; rm -rf /"',
+      'eval "ls && reboot"',
+    ]) {
+      expect(policy.evaluateCommand(command), command).toMatchObject({
+        allowed: false,
+        code: 'blocked',
+      });
+    }
+  });
+
+  it('enforces connectionCommandPrefixes across pipeline stages', () => {
+    const policy = createPolicy({}, {
+      filePolicy: {
+        defaultMode: 'exec',
+        connectionCommandPrefixes: { prod: ['docker ps', 'grep'] },
+      },
+    });
+    const conn = { id: 'prod', name: 'prod' };
+    expect(policy.evaluateCommand('docker ps -a | grep nginx', { connection: conn }).allowed).toBe(true);
+    expect(policy.evaluateCommand('docker ps | python3 -c "print(1)"', { connection: conn })).toMatchObject({
+      allowed: false,
+      code: 'not-allowlisted',
+    });
+  });
+
+  it('allows filenames containing double dots while blocking path traversal in connectionRoots', () => {
+    const policy = createPolicy({}, {
+      filePolicy: {
+        connectionRoots: { prod: ['/var/log', '~/app'] },
+      },
+    });
+    const conn = { id: 'prod', name: 'prod' };
+    expect(policy.checkPathAllowed('/var/log/app..bak', conn).allowed).toBe(true);
+    expect(policy.checkPathAllowed('~/app/config.yaml', conn).allowed).toBe(true);
+    expect(policy.checkPathAllowed('/var/log/../etc/passwd', conn).allowed).toBe(false);
+    expect(policy.checkPathAllowed('/var/log/a\0b', conn).allowed).toBe(false);
+  });
+
+  it('protects dataDir and enforces localRoots for local file transfers', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-ssh-mcp-local-'));
+    const dataDir = path.join(tmpRoot, 'data');
+    const shareDir = path.join(tmpRoot, 'share');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(shareDir, { recursive: true });
+    try {
+      const defaultPolicy = createPolicy({});
+      expect(defaultPolicy.checkLocalPathAllowed(path.join(dataDir, 'secret.key'), { dataDir })).toMatchObject({
+        allowed: false,
+        code: 'local-path-forbidden',
+      });
+      expect(defaultPolicy.checkLocalPathAllowed(path.join(shareDir, 'file.bin'), { dataDir }).allowed).toBe(true);
+
+      const scopedPolicy = createPolicy({ MCP_LOCAL_ROOTS: JSON.stringify([shareDir]) });
+      expect(scopedPolicy.checkLocalPathAllowed(path.join(shareDir, 'sub', 'a.txt'), { dataDir }).allowed).toBe(true);
+      expect(scopedPolicy.checkLocalPathAllowed(path.join(tmpRoot, 'outside.txt'), { dataDir })).toMatchObject({
+        allowed: false,
+        code: 'local-path-forbidden',
+      });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
